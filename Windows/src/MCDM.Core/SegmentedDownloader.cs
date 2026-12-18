@@ -42,6 +42,17 @@ public sealed class SegmentedDownloader
     public Action<int>? OnConnectionLimit;
     /// The file on the server is not the one the parts on disk came from: the download starts over.
     public Action? OnRestart;
+    /// How much of the download is on the disk itself, no longer only in the system's write cache: raised (on a
+    /// thread-pool thread) each time the part file has been flushed, with the state from just before the flush.
+    /// (0, none) when the part file is thrown away and begun again. A list that is to survive a power failure keeps
+    /// this, not the live count from OnProgress: what the cache held is zeros in the file afterwards.
+    public Action<long, SegmentInfo[]>? OnFlushed;
+    /// The run has ended and its part file could not be flushed (the disk went away under the download): of what
+    /// OnProgress last counted, only what OnFlushed reported before is certain to be on the disk.
+    public Action? OnFlushFailed;
+
+    /// How often the part file is flushed while a download with several connections runs.
+    public static TimeSpan FlushInterval { get; set; } = TimeSpan.FromSeconds(5);
 
     public static TimeSpan IdleTimeout { get; set; } = TimeSpan.FromSeconds(30);
     internal static double BackoffScale { get; set; } = 1;      // tests shorten the waits
@@ -52,12 +63,17 @@ public sealed class SegmentedDownloader
     private readonly HttpClient http;
     private readonly CancellationTokenSource stopCts = new();
     private readonly object gate = new();
-    private Uri requestUrl;
+    private volatile Uri requestUrl;    // read by every connection as it starts
     private SegmentInfo[] segments = [];
     private SafeFileHandle? file;
     private bool single;
     private long singleReceived;
     private volatile bool stopped;
+    private volatile bool discarded;    // stopped to be deleted: nothing more is flushed
+    /// Held while the part file is flushed and its state reported, and while it is thrown away: a report of the old
+    /// file's state never arrives after the one that says it is gone.
+    private readonly object flushGate = new();
+    private bool lastFlushDone;         // guarded by flushGate
     private long lastReport;
     private string? etag;               // validators of the file being fetched
     private string? lastModified;
@@ -68,6 +84,11 @@ public sealed class SegmentedDownloader
     private int transferring, peakTransferring;     // connections receiving data now / at most at once
     private int restarts;
     private const int MaxRestarts = 2;
+    /// Set while requests go straight to the address the probe was redirected to (`requestUrl`): the address they
+    /// started from. A redirect often ends at a signed link that runs out while the download is still going; the
+    /// download then goes back to this address, once for every probe (RunMultiAsync.AskAgain). Guarded by `gate`
+    /// while connections run.
+    private Uri? resolvedFrom;
     /// A connection this many times slower than the others is dropped and its part fetched again on a new one.
     private const double SlowFactor = 8;
     private const int MaxReplacementsPerPart = 2;
@@ -94,8 +115,11 @@ public sealed class SegmentedDownloader
     public void Start() => Task.Run(RunAsync);
 
     /// Pause or cancel. The last segment state is reported through `OnProgress`.
-    public void Stop()
+    /// `discard`: the part file is about to be deleted (cancel, remove), so it is not flushed to the disk any more;
+    /// a flush would hold it open and keep a download restarted right away from creating it again.
+    public void Stop(bool discard = false)
     {
+        if (discard) discarded = true;
         stopped = true;
         try { stopCts.Cancel(); } catch { }
         // Let go of the part file now, not when the last connection has unwound: on NTFS a file deleted while a
@@ -107,18 +131,26 @@ public sealed class SegmentedDownloader
     private async Task RunAsync()
     {
         Exception? error = null;
+        var flushing = CancellationTokenSource.CreateLinkedTokenSource(stopCts.Token);
+        _ = FlushLoopAsync(flushing.Token);
         try
         {
             var ct = stopCts.Token;
-            await ResolveDriveAsync(ct).ConfigureAwait(false);
-            var canResume = config.ResumeTotal > 0 && config.ResumeSegments.Count > 0 && File.Exists(config.PartPath);
+            var canResume = config.ResumeTotal > 0 && config.ResumeSegments.Count > 0 && PartFileMatches(config.PartPath, config.ResumeTotal);
             if (canResume)
             {
-                segments = [.. config.ResumeSegments];
+                // Before the first request, which may fail (a Google Drive link is asked about first): whatever
+                // happens, the state reported at the end is the one the resume started from, not "nothing yet",
+                // which would wipe the item's parts.
+                lock (gate) segments = [.. config.ResumeSegments];
                 etag = config.ResumeETag;
                 lastModified = config.ResumeLastModified;
                 expectedTotal = config.ResumeTotal;
                 resuming = true;
+            }
+            await ResolveDriveAsync(ct).ConfigureAwait(false);
+            if (canResume)
+            {
                 OpenFile(create: false, preallocate: null);
                 await RunMultiAsync(ct).ConfigureAwait(false);
             }
@@ -133,12 +165,22 @@ public sealed class SegmentedDownloader
         }
         finally
         {
-            CloseFile();
+            try { flushing.Cancel(); } catch { }
             http.Dispose();
         }
 
         var (received, snapshot) = Snapshot();
-        OnProgress?.Invoke(received, snapshot);
+        try
+        {
+            OnProgress?.Invoke(received, snapshot);
+            // Before anyone hears how it ended: a finished file is on the disk before it gets its name, and a paused
+            // or failed one before the list says how much of it there is.
+            FlushPart(last: true);
+        }
+        finally
+        {
+            CloseFile();
+        }
         // Extra connections refused while others were served, and never as many at work as asked for: that is what
         // the server accepts. 503s while nothing was coming in (an overloaded server) say nothing about a limit.
         if (limited && peakTransferring > 0 && peakTransferring < Math.Max(1, config.SegmentCount))
@@ -151,6 +193,13 @@ public sealed class SegmentedDownloader
     private async Task RunFreshAsync(CancellationToken ct)
     {
         resuming = false;
+        // Starting over within a run: asked at the address the download was started with, as a new run would, not at
+        // the one an earlier probe was sent on to (which may be why the file looked changed, or have run out).
+        if (resolvedFrom is { } first)
+        {
+            requestUrl = first;
+            resolvedFrom = null;
+        }
         ProbeResult? probe = null;
         try { probe = await ProbeAsync(ct).ConfigureAwait(false); }
         // Some servers (signed / one-shot links, anti download-manager checks) refuse a Range request
@@ -168,7 +217,11 @@ public sealed class SegmentedDownloader
         var count = probe.SupportsRanges
             ? (int)Math.Max(1, Math.Min(config.SegmentCount, probe.TotalBytes / config.MinSegmentSize))
             : 1;
-        if (probe.SupportsRanges && count > 1)
+        // One connection goes the same way as several: one part, asked for with Range. A broken connection is then
+        // tried again from where it stopped, and a paused download goes on from there (asking for the same file:
+        // If-Range), instead of starting over each time. A server that refuses or ignores that Range request gets
+        // the plain one after all (the fallback in RunMultiAsync).
+        if (probe.SupportsRanges && probe.TotalBytes > 0)
         {
             segments = MakeSegments(probe.TotalBytes, count);
             OpenFile(create: true, preallocate: probe.TotalBytes);
@@ -176,7 +229,8 @@ public sealed class SegmentedDownloader
         }
         else
         {
-            await RunSingleAsync(ct).ConfigureAwait(false);
+            // A probe that could not tell the size leaves that to the stream's own answer.
+            await RunSingleAsync(ct, reportProbe: probe.TotalBytes <= 0).ConfigureAwait(false);
         }
     }
 
@@ -202,6 +256,9 @@ public sealed class SegmentedDownloader
     }
 
     private static readonly HashSet<string> credentialHeaders = new(StringComparer.OrdinalIgnoreCase) { "Cookie", "Authorization", "Proxy-Authorization" };
+
+    /// Headers that sign the user in (they are never sent to another host, and a finished download forgets them).
+    internal static bool IsCredentialHeader(string name) => credentialHeaders.Contains(name);
 
     /// Credentials (Cookie/Authorization) are only sent to the host the download was requested for,
     /// never to a host reached through a redirect. Google Drive's hosts count as one: a share link is fetched from its
@@ -231,9 +288,10 @@ public sealed class SegmentedDownloader
 
     /// Sends a GET (or HEAD) and follows redirects. Returns as soon as the response headers are in.
     /// `ifRange`: the Range is honoured only while the file is still this one; otherwise the server sends all of it (200).
-    private async Task<(HttpResponseMessage, Uri)> SendAsync(string? range, CancellationToken ct, string? ifRange = null, bool head = false)
+    /// `from`: the address to start at, for a caller that has to know which one it was; otherwise the one in use now.
+    private async Task<(HttpResponseMessage, Uri)> SendAsync(string? range, CancellationToken ct, string? ifRange = null, bool head = false, Uri? from = null)
     {
-        var url = requestUrl;
+        var url = from ?? requestUrl;
         for (int hop = 0; hop <= MaxRedirects; hop++)
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -314,17 +372,23 @@ public sealed class SegmentedDownloader
             bool ranges = false;
             var contentRange = Header(resp, "Content-Range");
             if (status == 206 && contentRange != null && contentRange.LastIndexOf('/') is var slash and >= 0
-                && long.TryParse(contentRange[(slash + 1)..].Trim(), out var t))
+                && long.TryParse(contentRange[(slash + 1)..].Trim(), out var t) && t > 0)
             {
                 total = t;
                 ranges = true;
             }
-            else
+            else if (status != 206)
             {
                 if (resp.Content.Headers.ContentLength is { } n) total = n;
                 var accept = Header(resp, "Accept-Ranges")?.ToLowerInvariant() ?? "";
                 ranges = total > 0 && accept.Contains("bytes");
             }
+            // else: a part without the file's size ("bytes 0-0/*"). Its Content-Length is that of the one byte asked
+            // for, not of the file: the size is unknown, and the file is fetched as one plain stream.
+
+            // Later requests go straight to where the redirects led; the address they started from is kept for when
+            // that one stops serving (see resolvedFrom).
+            if (finalUrl != requestUrl) resolvedFrom = requestUrl;
             requestUrl = finalUrl;
 
             var name = FileNameFromContentDisposition(Header(resp, "Content-Disposition"));
@@ -416,6 +480,90 @@ public sealed class SegmentedDownloader
         try { h?.Dispose(); } catch { }
     }
 
+    /// Whether the part file is there and as long as the file it is a part of. It is given that length when it is
+    /// created, so any other length means it is not the file the segment table describes (cut short by a power
+    /// failure or a disk check, or replaced): resuming would leave holes in the finished file.
+    public static bool PartFileMatches(string path, long total)
+    {
+        try
+        {
+            var info = new FileInfo(path);
+            return info.Exists && info.Length == total;
+        }
+        catch { return false; }
+    }
+
+    /// Forces a file out of the system's write cache onto the disk by its path, for when no handle is open any more
+    /// (after Stop, or when the app closes): the cache belongs to the file, not to the handle that wrote.
+    /// False when that did not work (see Flush).
+    public static bool TryFlushToDisk(string path)
+    {
+        try
+        {
+            using var h = File.OpenHandle(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+            return Flush(h);
+        }
+        catch { return false; }
+    }
+
+    /// True when what was written to the file is on the disk, and also where the file system has no such operation
+    /// (some network and virtual drives): there the app can do no better than it did before, and a download must not
+    /// lose its place over it. False when the flush failed: the disk is gone or failing, and what was written last
+    /// may never have reached it.
+    private static bool Flush(SafeFileHandle handle)
+    {
+        try
+        {
+            RandomAccess.FlushToDisk(handle);
+            return true;
+        }
+        // ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, ERROR_INVALID_PARAMETER, ERROR_CALL_NOT_IMPLEMENTED
+        catch (IOException e) when (OperatingSystem.IsWindows() && (e.HResult & 0xFFFF) is 1 or 50 or 87 or 120) { return true; }
+        catch { return false; }
+    }
+
+    /// A single stream cannot be resumed, so only its end is flushed.
+    private async Task FlushLoopAsync(CancellationToken ct)
+    {
+        try
+        {
+            while (true)
+            {
+                await Task.Delay(FlushInterval, ct).ConfigureAwait(false);
+                bool one;
+                lock (gate) one = single;
+                if (!one) FlushPart();
+            }
+        }
+        catch (OperationCanceledException) { }
+    }
+
+    /// Flushes the part file and reports the state from just before (OnFlushed). A byte is counted only after it has
+    /// been written (CopyAsync), so everything in that state is on the disk once the flush returns. A flush that
+    /// did not work reports nothing, and the last report stands; when it was the last one of the run, OnFlushFailed
+    /// says so.
+    private void FlushPart(bool last = false)
+    {
+        lock (flushGate)
+        {
+            if (lastFlushDone || discarded) return;
+            lastFlushDone = last;
+            var (received, snapshot) = Snapshot();
+            SafeFileHandle? h;
+            bool one;
+            lock (gate) { h = file; one = single; }
+            var onDisk = h != null && Flush(h);
+            // By its path only once the run is over and Stop() has closed the handle. Never while it runs: the part
+            // file may be about to be deleted and created again, and a second handle would be in the way of that.
+            // Nor for a single stream: it cannot be resumed, and its restart creates the file again straight away.
+            var resumable = last && !one && config.PartPath.Length > 0;
+            if (!onDisk && resumable) onDisk = TryFlushToDisk(config.PartPath);
+            if (discarded) return;
+            if (onDisk) OnFlushed?.Invoke(received, snapshot);
+            else if (resumable) OnFlushFailed?.Invoke();
+        }
+    }
+
     private void Write(byte[] buffer, int count, long offset)
     {
         var h = file ?? throw new OperationCanceledException();
@@ -505,6 +653,14 @@ public sealed class SegmentedDownloader
         expectedTotal > 0 && Header(resp, "Content-Range") is { } range && range.LastIndexOf('/') is var slash and >= 0
         && long.TryParse(range[(slash + 1)..].Trim(), out var total) && total != expectedTotal;
 
+    /// Whether a part answer begins where it was asked to. An answer without Content-Range says nothing either way.
+    internal static bool StartsAt(HttpResponseMessage resp, long from)
+    {
+        if (Header(resp, "Content-Range") is not { } range) return true;
+        var m = System.Text.RegularExpressions.Regex.Match(range, @"^\s*bytes\s+(\d+)-");
+        return !m.Success || (long.TryParse(m.Groups[1].Value, out var start) && start == from);
+    }
+
     private async Task RunMultiAsync(CancellationToken stop)
     {
         using var multi = CancellationTokenSource.CreateLinkedTokenSource(stop);
@@ -579,6 +735,25 @@ public sealed class SegmentedDownloader
             return segments.Length - 1;
         }
 
+        // A refusal (or a web page) where a part was expected, with data already on disk. When the requests were
+        // going straight to the address the probe had been redirected to, that address has most likely run out (a
+        // signed link): the download goes back to the address it was started with, which sends each new connection
+        // on to a fresh one, and the part is asked for again. `asked`: the address this part's request started at.
+        // False when there is no other address to ask: the refusal stands. Not endless: there is one way back for
+        // every probe, and a run probes at most 1 + MaxRestarts times.
+        bool AskAgain(int i, Uri asked)
+        {
+            if (ReferenceEquals(asked, requestUrl))
+            {
+                if (resolvedFrom is not { } first) return false;
+                requestUrl = first;
+                resolvedFrom = null;
+            }
+            // else: sent before another connection took the download back; it goes to the address in use now.
+            if (!pending.Contains(i)) pending.AddFirst(i);
+            return true;
+        }
+
         void Launch(int index)
         {
             active++;
@@ -626,9 +801,11 @@ public sealed class SegmentedDownloader
             try
             {
                 string range;
-                lock (gate) range = $"bytes={segments[i].Start + segments[i].Received}-{segments[i].End}";
+                long from;
+                lock (gate) { from = segments[i].Start + segments[i].Received; range = $"bytes={from}-{segments[i].End}"; }
                 var validator = IfRangeValue();
-                var (resp, _) = await SendAsync(range, token, validator).ConfigureAwait(false);
+                var asked = requestUrl;
+                var (resp, _) = await SendAsync(range, token, validator, from: asked).ConfigureAwait(false);
                 using (resp)
                 {
                     var status = (int)resp.StatusCode;
@@ -636,11 +813,16 @@ public sealed class SegmentedDownloader
                     {
                         lock (gate) { changed = true; multi.Cancel(); }
                     }
+                    else if (status == 206 && !StartsAt(resp, from))
+                    {
+                        // A part that begins somewhere else than asked (a broken proxy or cache) would be written to the
+                        // wrong place in the file: not taken, asked for again.
+                        lock (gate) Retry(i, null);
+                    }
                     else if (status == 206)
                     {
                         lock (gate)
                         {
-                            retries[i] = 0;
                             peakTransferring = Math.Max(peakTransferring, ++transferring);
                             run.StartTick = Environment.TickCount64;
                             run.StartReceived = segments[i].Received;
@@ -657,7 +839,15 @@ public sealed class SegmentedDownloader
                         }
                         finally
                         {
-                            lock (gate) { transferring--; run.Samples = null; }
+                            lock (gate)
+                            {
+                                transferring--;
+                                run.Samples = null;
+                                // Attempts are counted afresh only once data has come in. An answer that promises the
+                                // part and then sends nothing is one more failed attempt: counted from zero each time
+                                // it would be tried for ever (a single connection has no other part to get on with).
+                                if (segments[i].Received > run.StartReceived) retries[i] = 0;
+                            }
                         }
                         lock (gate)
                         {
@@ -676,7 +866,10 @@ public sealed class SegmentedDownloader
                         {
                             // A web page where file parts were expected: an expired link or a login/quota page. Once data
                             // is on disk, starting over would replace it with that page: stop, so it can be resumed later.
-                            if (resuming || segments.Any(s => s.Received > 0)) Fatal(new DownloadFailure(Loc.T("The server sent a web page instead of the file (the link may have expired). Try again later, or download it again from the browser.")));
+                            if (resuming || segments.Any(s => s.Received > 0))
+                            {
+                                if (!AskAgain(i, asked)) Fatal(new DownloadFailure(Loc.T("The server sent a web page instead of the file (the link may have expired). Try again later, or download it again from the browser.")));
+                            }
                             else { fallback = true; multi.Cancel(); }
                         }
                     }
@@ -702,9 +895,14 @@ public sealed class SegmentedDownloader
                             // 401/403/410… before anything arrived: the server answered the probe but refuses parallel
                             // connections — continue on one, the way a browser downloads. Once data is on disk (or when
                             // resuming) starting over could throw it away for a login page: stop with the status instead,
-                            // so the download can be resumed later with fresh cookies.
-                            if (resuming || segments.Any(s => s.Received > 0)) Fatal(new HttpStatusError(status));
-                            else { fallback = true; acceptedConnections = 1; multi.Cancel(); }
+                            // so the download can be resumed later with fresh cookies. Before that, a download that was
+                            // redirected goes back to its first address once (AskAgain): the link may only have run out.
+                            if (resuming || segments.Any(s => s.Received > 0))
+                            {
+                                if (!AskAgain(i, asked)) Fatal(Refused(status));
+                            }
+                            // (A file asked for in one part was not refused for being asked in parallel: no limit to remember.)
+                            else { fallback = true; if (segments.Length > 1) acceptedConnections = 1; multi.Cancel(); }
                         }
                     }
                 }
@@ -776,9 +974,25 @@ public sealed class SegmentedDownloader
         if (fatal != null) throw fatal;
         if (changed)
         {
-            if (++restarts > MaxRestarts) throw new DownloadFailure(Loc.T("The file on the server keeps changing"));
-            CloseFile();
-            lock (gate) segments = [];
+            if (++restarts > MaxRestarts)
+            {
+                // A file asked for in one part that comes back with another size every time is made on request (a
+                // generated page or report): it cannot be resumed, so it is fetched the plain way, as it was before
+                // one connection went through Range.
+                if (segments.Length == 1)
+                {
+                    OnProgress?.Invoke(0, []);
+                    await RunSingleAsync(stop, reportProbe: true).ConfigureAwait(false);
+                    return;
+                }
+                throw new DownloadFailure(Loc.T("The file on the server keeps changing"));
+            }
+            lock (flushGate)
+            {
+                CloseFile();
+                lock (gate) segments = [];
+                OnFlushed?.Invoke(0, []);
+            }
             // The item drops the old parts now: were the app to stop before the new ones are reported, a later
             // resume would trust them, against a fresh part file and the new file's validators.
             OnProgress?.Invoke(0, []);
@@ -820,6 +1034,13 @@ public sealed class SegmentedDownloader
         resp.Content.Headers.ContentType?.MediaType is { } type
         && (type.Equals("text/html", StringComparison.OrdinalIgnoreCase) || type.Equals("application/xhtml+xml", StringComparison.OrdinalIgnoreCase));
 
+    /// A refusal once part of the file is here, and with no other address left to ask. 403 and 410 are what a link
+    /// that has run out answers with: the message says so, and what to do, instead of the bare number. The status is
+    /// kept, so the download can still be handed to the browser, which reopens the page it came from.
+    internal static HttpStatusError Refused(int status) => status is 403 or 410
+        ? new HttpStatusError(status, Loc.T("The link of this download has expired, or the server no longer allows it (HTTP {0}). Start the download again from the page it came from.", status))
+        : new HttpStatusError(status);
+
     /// Statuses that mean "slow down / try again later" rather than "no".
     internal static bool IsThrottle(int status) => status is 408 or 425 or 429 or 500 or 502 or 503 or 504;
 
@@ -834,8 +1055,12 @@ public sealed class SegmentedDownloader
             var status = (int)resp.StatusCode;
             if (status is < 200 or > 299) throw new HttpStatusError(status);
             // From here on the download starts over as one stream into a fresh part file.
-            CloseFile();
-            lock (gate) { segments = []; single = true; singleReceived = 0; }
+            lock (flushGate)
+            {
+                CloseFile();
+                lock (gate) { segments = []; single = true; singleReceived = 0; }
+                OnFlushed?.Invoke(0, []);
+            }
             OpenFile(create: true, preallocate: null);
             // The real GET may differ from the probe (dynamic responses); trust its Content-Length.
             var total = resp.Content.Headers.ContentLength is > 0 and var n ? n : -1;

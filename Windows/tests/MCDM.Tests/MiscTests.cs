@@ -20,6 +20,25 @@ public class MiscTests
     [InlineData("Dilekçe Örneği (İstanbul).docx", "Dilekçe Örneği (İstanbul).docx")]
     public void Sanitizes_names_for_ntfs(string input, string expected) => Assert.Equal(expected, FileNames.Sanitize(input));
 
+    /// A right-to-left override makes "photo" + U+202E + "gpj.exe" read "photoexe.jpg". The characters are built from
+    /// their numbers here, so that none of them sits invisibly in this file.
+    [Fact]
+    public void Direction_overrides_are_dropped_from_names()
+    {
+        var rlo = (char)0x202E;
+        Assert.Equal("photogpj.exe", FileNames.Sanitize("photo" + rlo + "gpj.exe"));
+        Assert.Equal("download", FileNames.Sanitize(new string(new[] { (char)0x2066, (char)0x202A, (char)0x2069, (char)0x202C })));
+        Assert.Equal("Dilekçe (1).docx", FileNames.Sanitize("Dilekçe (1).docx"));
+    }
+
+    /// The user's own yt-dlp.conf (or one beside the download) could skip a video or run a command: never read.
+    [Fact]
+    public void Yt_dlp_reads_no_configuration_file_of_its_own()
+    {
+        var args = VideoDownloader.BuildArguments(new Uri("https://v.example/1"), "/dl", [], new Dictionary<string, string>(), null, null, null);
+        Assert.Equal("--ignore-config", args[0]);
+    }
+
     [Theory]
     [InlineData("Ders 3: Osmanlı / Selçuklu?", "Ders 3： Osmanlı ⧸ Selçuklu？")]
     [InlineData("a*b\"c<d>e|f\\g", "a＊b＂c＜d＞e｜f⧹g")]

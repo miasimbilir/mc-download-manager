@@ -108,6 +108,16 @@ public sealed class DownloadItem : INotifyPropertyChanged
     [JsonIgnore] public FileCategory Category => FileCategories.Detect(FileName, Kind);
     [JsonIgnore] public bool IsFinished => State == DownloadState.completed;
 
+    /// Nothing of it has been fetched yet: it waits for its turn (or for "Download"), and can still be sent elsewhere.
+    [JsonIgnore] public bool NotStarted =>
+        State is DownloadState.queued or DownloadState.paused && ReceivedBytes == 0 && Segments.Count == 0 && WorkingPath == null;
+
+    /// Removing the row would throw away something already fetched (or being fetched). A video between two of its
+    /// files stands at 0 bytes although the first one is on the disk; WorkingPath tells.
+    [JsonIgnore] public bool LosesProgressWhenRemoved =>
+        State.IsActive()
+        || (State is DownloadState.queued or DownloadState.paused or DownloadState.failed && (ReceivedBytes > 0 || WorkingPath != null));
+
     // ---- Display helpers (list columns, download window) ----
 
     [JsonIgnore] public string CategoryLabel => Category.Label();
@@ -153,7 +163,8 @@ public class DownloadFailure(string message, bool local = false) : Exception(mes
     public bool Local { get; } = local;
 }
 
-public sealed class HttpStatusError(int status) : DownloadFailure(Loc.T("Server returned HTTP {0}", status))
+/// `message`: for a refusal whose likely reason can be told (SegmentedDownloader.Refused); otherwise the bare status.
+public sealed class HttpStatusError(int status, string? message = null) : DownloadFailure(message ?? Loc.T("Server returned HTTP {0}", status))
 {
     public int Status { get; } = status;
 }
@@ -349,6 +360,9 @@ public static class FileNames
     /// characters or device names, no trailing dots/spaces, bounded length.
     public static string Sanitize(string s)
     {
+        // Direction overrides and isolates make a name read back to front: "photo" + U+202E + "gpj.exe" is drawn as
+        // "photoexe.jpg", a program dressed up as a picture. They are invisible and carry nothing of the name: dropped.
+        if (s.Any(IsDirectionControl)) s = new string(s.Where(c => !IsDirectionControl(c)).ToArray());
         var chars = s.ToCharArray();
         for (int i = 0; i < chars.Length; i++)
         {
@@ -367,6 +381,9 @@ public static class FileNames
         if (reserved.Contains(stemOnly)) n = "_" + n;
         return n.Length == 0 ? "download" : n;
     }
+
+    /// U+202A–U+202E (embeddings, overrides) and U+2066–U+2069 (isolates).
+    private static bool IsDirectionControl(char c) => (c >= 0x202A && c <= 0x202E) || (c >= 0x2066 && c <= 0x2069);
 
     /// A video title as yt-dlp will name the file: it swaps the characters Windows forbids for look-alike full-width
     /// ones ("a: b" → "a： b"), so the name shown while waiting is the one the file gets.

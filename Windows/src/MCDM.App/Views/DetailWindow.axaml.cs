@@ -1,3 +1,4 @@
+using Avalonia.Platform.Storage;
 using System.ComponentModel;
 using Avalonia.Controls;
 
@@ -40,6 +41,24 @@ public partial class DetailWindow : Window
             else { app.Store.Remove(item.Id); Close(); }
         };
         BrowserButton.Click += (_, _) => { app.Store.HandOffToBrowser(item.Id); Close(); };
+        ChangeFolder.Click += async (_, _) =>
+        {
+            try
+            {
+                IStorageFolder? start = null;
+                var dir = app.Store.DestinationDirectory(item);
+                while (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) dir = Path.GetDirectoryName(dir);
+                try { if (!string.IsNullOrEmpty(dir)) start = await StorageProvider.TryGetFolderFromPathAsync(dir); } catch { }
+                var folders = await StorageProvider.OpenFolderPickerAsync(new FolderPickerOpenOptions
+                {
+                    Title = Loc.T("Save to"), AllowMultiple = false, SuggestedStartLocation = start,
+                });
+                if (folders.Count > 0 && folders[0].TryGetLocalPath() is { Length: > 0 } chosen)
+                    app.Store.SetDirectory(item.Id, chosen);
+                Refresh();
+            }
+            catch { }
+        };
         DoneClose.Click += (_, _) => Close();
         DoneReveal.Click += (_, _) => app.Store.Reveal(item);
         DoneOpen.Click += (_, _) => { app.Store.Open(item); Close(); };
@@ -92,6 +111,11 @@ public partial class DetailWindow : Window
         ResumeText.Text = item.Kind == DownloadKind.video ? "yt-dlp"
             : item.SupportsRanges ? Loc.T("Yes")
             : item.State is DownloadState.queued or DownloadState.probing ? "?" : Loc.T("No");
+        // Waiting to start: what is to come, not progress, speed and time left, which would make it look started and
+        // paused; and the folder can still be changed.
+        var notStarted = item.NotStarted;
+        foreach (var c in new Control[] { DownloadedKey, DownloadedText, RateKey, RateText, EtaKey, EtaText, ResumeKey, ResumeText }) c.IsVisible = !notStarted;
+        ChangeFolder.IsVisible = notStarted;
         var save = item.FinalPath ?? app.Store.DestinationPath(item);
         SaveText.Text = save;
         ToolTip.SetTip(SaveText, save);
@@ -128,8 +152,10 @@ public partial class DetailWindow : Window
         BrowserButton.IsVisible = handOff;
         CloseWhenDone.IsVisible = !handOff;
 
-        DetailsPanel.IsVisible = showDetails;
-        if (!showDetails) return;
+        Bar.IsVisible = !notStarted;
+        ToggleDetails.IsVisible = !notStarted;
+        DetailsPanel.IsVisible = showDetails && !notStarted;
+        if (!DetailsPanel.IsVisible) return;
         var video = item.Kind == DownloadKind.video;
         ConnView.IsVisible = !video;
         LogView.IsVisible = video;

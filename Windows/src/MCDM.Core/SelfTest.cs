@@ -108,7 +108,7 @@ public static class SelfTest
             dl.Start();
             var deadline = DateTime.UtcNow.AddSeconds(20);
             while (Volatile.Read(ref received) < 200_000 && DateTime.UtcNow < deadline) Thread.Sleep(20);
-            dl.Stop();
+            dl.Stop(discard: true);     // as the app cancels: the file is not flushed (and held open) on its way out
             File.Delete(part);
             Thread.Sleep(500);
             origin.ChunkDelayMs = 0;

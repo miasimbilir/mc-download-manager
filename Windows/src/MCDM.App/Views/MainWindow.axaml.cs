@@ -247,13 +247,48 @@ public partial class MainWindow : Window
         else if (e.Key == Key.Delete)
         {
             e.Handled = true;
-            foreach (var i in Selected) store.Remove(i.Id);
+            await RemoveSelected();
         }
         else if (e.Key == Key.Enter && Selected.Count > 0)
         {
             e.Handled = true;
             foreach (var i in Selected) app.ShowDetail(i.Id);
         }
+    }
+
+    private bool removeAsking;
+
+    /// The Delete key: an unfinished download takes what it has fetched with it, so a slip of the finger is asked about.
+    private async Task RemoveSelected()
+    {
+        if (removeAsking) return;
+        var items = Selected;
+        var losing = items.Where(i => i.LosesProgressWhenRemoved).ToList();
+        if (losing.Count > 0)
+        {
+            removeAsking = true;
+            try
+            {
+                var (title, message) = RemoveQuestion(losing);
+                // "Never Mind" comes first: Enter right after the slip keeps the download as well.
+                var (button, _) = await PromptWindow.Ask(this, title, message, [Loc.T("Never Mind"), Loc.T("Delete")], cancelIndex: 0);
+                if (button != 1) return;
+            }
+            finally { removeAsking = false; }
+        }
+        foreach (var i in items) store.Remove(i.Id);
+    }
+
+    internal static (string Title, string Message) RemoveQuestion(IReadOnlyList<DownloadItem> losing)
+    {
+        const int shown = 5;
+        var names = losing.Take(shown).Select(i => i.FileName).ToList();
+        if (losing.Count > shown) names.Add(Loc.T("…and {0} more", losing.Count - shown));
+        return (
+            Loc.T("Are you sure you want to delete this?"),
+            string.Join("\n", names) + "\n" + (losing.Count == 1
+                ? Loc.T("This file has not fully downloaded yet.")
+                : Loc.T("These files have not fully downloaded yet.")));
     }
 
     private void OnDrop(object? sender, DragEventArgs e)

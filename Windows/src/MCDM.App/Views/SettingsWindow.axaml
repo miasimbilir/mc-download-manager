@@ -218,6 +218,7 @@
               <ProgressBar x:Name="InstallProgress" Minimum="0" Maximum="1" Height="4" IsVisible="False" />
               <TextBlock x:Name="InstallMessage" Classes="caption" IsVisible="False" />
               <TextBlock Classes="caption" Text="{l:T 'yt-dlp and ffmpeg are downloaded from GitHub into the app data folder the first time you download a video (checksum verified). Update yt-dlp when YouTube downloads stop working.'}" />
+              <CheckBox IsChecked="{Binding AutoUpdateYtDlp}" Content="{l:T 'Keep yt-dlp up to date automatically'}" />
               <Grid ColumnDefinitions="*,Auto">
                 <TextBox Text="{Binding YtdlpPath}" Watermark="{l:T 'Custom yt-dlp path (empty = automatic)'}" />
                 <Button Grid.Column="1" x:Name="ChooseYtDlp" Content="{l:T 'Choose…'}" Margin="8,0,0,0" />

@@ -143,7 +143,8 @@ public static class Updater
                 OnProgress = (received, _) => { if (total > 0) onProgress?.Invoke(Math.Min(1, (double)received / total)); },
                 OnFinish = e => done.TrySetResult(e),
             };
-            using var stop = ct.Register(() => { dl.Stop(); done.TrySetCanceled(ct); });
+            // discard: a cancelled installer download is not resumed; the next attempt deletes the part file first.
+            using var stop = ct.Register(() => { dl.Stop(discard: true); done.TrySetCanceled(ct); });
             dl.Start();
             if (await done.Task.ConfigureAwait(false) is { } error) throw error;
         }

@@ -58,6 +58,34 @@ public class StoreTests
         Assert.Equal("report 2026 (2).pdf", again.FileName);
     }
 
+    [Theory]
+    [InlineData(DownloadState.downloading, 0, null, true)]
+    [InlineData(DownloadState.probing, 0, null, true)]
+    [InlineData(DownloadState.paused, 5, null, true)]
+    [InlineData(DownloadState.failed, 5, null, true)]
+    [InlineData(DownloadState.queued, 5, null, true)]        // resumed, waiting for a free slot
+    [InlineData(DownloadState.paused, 0, "video.mp4", true)] // a video between its picture and its sound
+    [InlineData(DownloadState.queued, 0, null, false)]
+    [InlineData(DownloadState.paused, 0, null, false)]
+    [InlineData(DownloadState.failed, 0, null, false)]
+    [InlineData(DownloadState.cancelled, 0, "video.mp4", false)]
+    [InlineData(DownloadState.completed, 5, null, false)]
+    public void Only_a_row_with_something_to_lose_is_asked_about_before_it_is_removed(DownloadState state, long received, string? working, bool loses) =>
+        Assert.Equal(loses, new DownloadItem { State = state, ReceivedBytes = received, TotalBytes = 10, WorkingPath = working }.LosesProgressWhenRemoved);
+
+    [Fact]
+    public void A_download_that_has_not_started_can_be_sent_to_another_folder_and_one_that_has_cannot()
+    {
+        using var rig = new StoreTests.Rig(s => s.AutoStart = false);
+        var item = rig.Add("http://127.0.0.1:9/report.pdf");
+        var elsewhere = Path.Combine(rig.Dir, "elsewhere");
+        Assert.True(rig.On(s => s.SetDirectory(item.Id, elsewhere)));
+        Assert.Equal(Path.Combine(elsewhere, "report.pdf"), rig.On(s => s.DestinationPath(item)));      // as picked: no category folder
+        rig.On(s => { item.ReceivedBytes = 10; });
+        Assert.False(rig.On(s => s.SetDirectory(item.Id, rig.Dir)));
+        Assert.Equal(elsewhere, item.Directory);
+    }
+
     [Fact]
     public async Task Adds_an_extension_from_the_content_type_when_the_url_has_none()
     {

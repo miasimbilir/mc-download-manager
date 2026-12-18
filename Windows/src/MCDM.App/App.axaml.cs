@@ -85,6 +85,7 @@ public partial class App : Application, IStoreUi
             Shell.RefreshStartupPath();
             Shell.RestoreStartup(Settings);
             ToolInstaller.CleanUp();
+            VideoDownloader.CleanUpCookieCopies();
             Updater.CleanUp();
             // Lets the browser extensions start the app when a download arrives while it is closed.
             Task.Run(() => NativeHostRegistry.Register(Settings));
@@ -260,11 +261,13 @@ public partial class App : Application, IStoreUi
         var (button, _) = await PromptWindow.Ask(null,
             Loc.T("This file was already downloaded"),
             existing.FileName + "\n" + (existing.FinalPath ?? "") + (when.Length > 0 ? "\n" + Loc.T("Downloaded: {0}", when) : ""),
-            [Loc.T("Open"), Loc.T("Show in Folder"), Loc.T("Download Again"), Loc.T("Cancel")], cancelIndex: 3);
+            // "Show in Folder" first, so it is what Enter does: a page can ask for the same file again at any moment, and
+            // Enter pressed just then must not run what was downloaded.
+            [Loc.T("Show in Folder"), Loc.T("Open"), Loc.T("Download Again"), Loc.T("Cancel")], cancelIndex: 3);
         return button switch
         {
-            0 => DuplicateDecision.Open,
-            1 => DuplicateDecision.Reveal,
+            0 => DuplicateDecision.Reveal,
+            1 => DuplicateDecision.Open,
             2 => DuplicateDecision.DownloadAgain,
             _ => DuplicateDecision.Cancel,
         };

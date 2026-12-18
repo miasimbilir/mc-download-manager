@@ -74,7 +74,9 @@ internal static class Ui
     /// "C:\…\Downloads  [Choose…]": shows `current()` and lets the user pick another folder.
     public static Grid FolderRow(Window owner, Func<string> current, Action<string> picked)
     {
-        var path = new TextBlock { TextTrimming = TextTrimming.PathSegmentEllipsis, VerticalAlignment = VerticalAlignment.Center };
+        // Not PathSegmentEllipsis: Avalonia's path trimming can throw while rendering (ShapedTextRun.Split(0)) and take
+        // the app down; it did on the download window's "Save to" for a playlist folder (Victus, round 9).
+        var path = new TextBlock { TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center };
         void Show()
         {
             path.Text = current();

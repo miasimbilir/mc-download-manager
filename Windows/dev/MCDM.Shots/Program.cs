@@ -167,7 +167,7 @@ foreach (var theme in new[] { ThemeVariant.Light, ThemeVariant.Dark })
     Console.WriteLine(box.Text == "rapor 2026.pdf" && !edited ? "CHECK ask window follows the probe: OK" : $"CHECK ask window follows the probe: FAILED (box \"{box.Text}\", edited {edited})");
     app.Store.Remove(asked.Id);
     Shot(PromptWindow.Create(Loc.T("This file was already downloaded"), done.FileName + "\n" + done.FinalPath + "\n" + Loc.T("Downloaded: {0}", Fmt.DateTimeShort(done.CompletedAt!.Value)),
-        [Loc.T("Open"), Loc.T("Show in Folder"), Loc.T("Download Again"), Loc.T("Cancel")], null, 3), "duplicate");
+        [Loc.T("Show in Folder"), Loc.T("Open"), Loc.T("Download Again"), Loc.T("Cancel")], null, 3), "duplicate");
     // 2.1: a refused download offered to the browser, an extension that stays outdated.
     Shot(PromptWindow.Create(Loc.T("Download in the browser instead?"),
         Loc.T("“{0}” could not be downloaded: {1}\n\nSome sites (for example WeTransfer) only allow their downloads in a browser. MC Download Manager can hand this download back to the browser.", failed.FileName, failed.ErrorMessage ?? ""),
@@ -227,6 +227,58 @@ Shot(PromptWindow.Create(Loc.T("Download the tools for videos?"),
         Loc.T("• deno ({0}): needed to unlock YouTube's video streams", ToolInstaller.DenoDownloadSize)),
     [Loc.T("Download"), Loc.T("Not Now")], null, 1), "promo-tools");
 app.Settings.Theme = "system";
+
+// The Delete key: asks about an unfinished download, Escape and the default button keep it, a finished one just goes.
+{
+    app.RequestedThemeVariant = ThemeVariant.Light;
+    void Check(string what, bool ok) => Console.WriteLine($"CHECK delete key: {what}: {(ok ? "OK" : "FAILED")}");
+    var w = new MainWindow(app);
+    w.Show();
+    Dispatcher.UIThread.RunJobs();
+    var list = w.FindControl<DataGrid>("List")!;
+    PromptWindow? Press(params DownloadItem[] rows)
+    {
+        // While the question is open the keyboard is the question's: only the key itself is sent again.
+        if (!w.OwnedWindows.Any())
+        {
+            list.SelectedItems.Clear();
+            foreach (var r in rows) list.SelectedItems.Add(r);
+            list.Focus();
+        }
+        w.KeyPress(Avalonia.Input.Key.Delete, Avalonia.Input.RawInputModifiers.None, Avalonia.Input.PhysicalKey.Delete, null);
+        Dispatcher.UIThread.RunJobs();
+        return w.OwnedWindows.OfType<PromptWindow>().FirstOrDefault();
+    }
+    void Answer(PromptWindow p, Avalonia.Input.Key key, Avalonia.Input.PhysicalKey physical)
+    {
+        p.KeyPress(key, Avalonia.Input.RawInputModifiers.None, physical, null);
+        Dispatcher.UIThread.RunJobs();
+    }
+    bool There(DownloadItem i) => app.Store.Find(i.Id) != null;
+
+    var first = Press(paused);
+    Check("unfinished is asked about and stays meanwhile", first != null && There(paused));
+    Check("a second press opens no second question", Press(paused) != null && w.OwnedWindows.OfType<PromptWindow>().Count() == 1);
+    if (first != null) Answer(first, Avalonia.Input.Key.Escape, Avalonia.Input.PhysicalKey.Escape);
+    Check("Escape keeps it", There(paused) && !w.OwnedWindows.Any());
+    if (Press(paused) is { } second) Answer(second, Avalonia.Input.Key.Enter, Avalonia.Input.PhysicalKey.Enter);
+    Check("Enter keeps it", There(paused) && !w.OwnedWindows.Any());
+    if (Press(paused, done) is { } third) Answer(third, Avalonia.Input.Key.Escape, Avalonia.Input.PhysicalKey.Escape);
+    Check("a mixed selection is kept whole", There(paused) && There(done));
+    var question = MainWindow.RemoveQuestion([paused]);
+    Shot(PromptWindow.Create(question.Title, question.Message, [Loc.T("Never Mind"), Loc.T("Delete")], null, 0), "remove");
+    question = MainWindow.RemoveQuestion([active, paused, video, active, paused, video, active]);
+    Shot(PromptWindow.Create(question.Title, question.Message, [Loc.T("Never Mind"), Loc.T("Delete")], null, 0), "remove-many");
+    if (Press(paused) is { } fourth)
+    {
+        var button = Avalonia.VisualTree.VisualExtensions.GetVisualDescendants(fourth).OfType<Button>().First(x => (x.Content as string) == Loc.T("Delete"));
+        button.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+        Dispatcher.UIThread.RunJobs();
+    }
+    Check("Remove removes it", !There(paused));
+    Check("a finished one goes without a question", Press(done) == null && !There(done));
+    w.Hide();
+}
 
 // An empty list
 foreach (var i in app.Store.Items.ToList()) app.Store.Remove(i.Id);

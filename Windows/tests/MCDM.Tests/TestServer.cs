@@ -18,11 +18,19 @@ public sealed class TestServer : IDisposable
     public ConcurrentQueue<(string Path, Dictionary<string, string> Headers, string Method)> Requests { get; } = new();
     public int MaxConcurrent;           // /throttle: answer 429 above this many open transfers
     public int DropFirst;               // /flaky: cut this many range responses short
+    public int WrongStartOnce = 1;
+    public int Changes;
     public int BusyFirst;               // /busy: answer this many part requests with 503 (an overloaded server)
     public int ChunkDelayMs;            // /slow: pause between chunks
     public long SlowStart = -1;         // /one-slow: the part request starting here trickles (once), the others do not
     public int SlowOnce = 1;
     public int SlowChunkDelayMs;
+    public int Token = 1;               // /signed: the signature that is valid now; /link redirects to it
+    public int? Issued;                 // /link: hands out this signature instead (a site that keeps giving a dead link)
+    public int ExpiredStatus = 403;     // /signed: what a signature that is no longer valid is answered with
+    public bool ExpiredPage;            // /signed: … or with a web page that says so (200)
+    public int Refused;                 // /signed: requests turned away
+    public Action? OnCut;               // /flaky, /signed: called when a response is cut short, before the connection closes
     private int concurrent;
     public int PeakConcurrent;
     public int Throttled;
@@ -162,6 +170,56 @@ public sealed class TestServer : IDisposable
                 if (range is (0, 0)) break;
                 range = null;
                 break;
+            case "/link":
+                // A lasting address that sends on to a signed one, the way download pages and release assets do.
+                await Head(s, "302 Found", $"Location: /signed?t={Issued ?? Volatile.Read(ref Token)}", "Content-Length: 0");
+                return true;
+            case "/signed":
+                // Served only under the signature that is valid now.
+                if (path != $"/signed?t={Volatile.Read(ref Token)}")
+                {
+                    Interlocked.Increment(ref Refused);
+                    if (ExpiredPage)
+                    {
+                        var page = Encoding.ASCII.GetBytes("<html><body>This link has expired.</body></html>");
+                        await Head(s, "200 OK", "Content-Type: text/html", $"Content-Length: {page.Length}");
+                        if (!head) await s.WriteAsync(page);
+                    }
+                    else await Head(s, $"{ExpiredStatus} Refused", "Content-Length: 0");
+                    return true;
+                }
+                break;
+            case "/unknown-size":
+                // Answers the probe with a part, but does not tell the size of the file.
+                if (range is (0, 0))
+                {
+                    await Head(s, "206 Partial Content", "Content-Range: bytes 0-0/*", "Content-Length: 1", "Accept-Ranges: bytes", "Content-Type: application/octet-stream");
+                    await s.WriteAsync(data.AsMemory(0, 1));
+                    return true;
+                }
+                break;
+            case "/wrong-start":
+                // The first part asked for (not the probe) comes from further on than asked: a broken proxy or cache.
+                if (range is (var askedFrom, var askedTo) && askedTo > 0 && Interlocked.Decrement(ref WrongStartOnce) >= 0)
+                    range = (Math.Min(askedTo, askedFrom + 1000), askedTo);
+                break;
+            case "/changing":
+                // Made on request: every answer to a part has another size. The plain GET sends the whole file.
+                if (range is not null)
+                {
+                    total = data.LongLength - 1 - Interlocked.Increment(ref Changes) % 7;
+                    range = Range(headers, total);
+                }
+                break;
+            case "/empty-parts":
+                // Promises every part and sends none of it.
+                if (range is not null and not (0, 0))
+                {
+                    var (first, last) = range.Value;
+                    await Head(s, "206 Partial Content", $"Content-Range: bytes {first}-{last}/{total}", $"Content-Length: {last - first + 1}", "Accept-Ranges: bytes");
+                    return false;
+                }
+                break;
         }
 
         if (route == "/throttle" && range is not (0, 0))
@@ -198,11 +256,11 @@ public sealed class TestServer : IDisposable
 
             var length = end - start + 1;
             var trickle = route == "/one-slow" && range != null && start == SlowStart && Interlocked.Decrement(ref SlowOnce) >= 0;
-            var cut = route == "/flaky" && length > 1 && Interlocked.Decrement(ref DropFirst) >= 0 ? length / 2 : -1;
+            var cut = route is "/flaky" or "/signed" && length > 1 && Interlocked.Decrement(ref DropFirst) >= 0 ? length / 2 : -1;
             const int chunk = 64 * 1024;
             for (long sent = 0; sent < length;)
             {
-                if (cut >= 0 && sent >= cut) return false;       // drop the connection mid-body
+                if (cut >= 0 && sent >= cut) { OnCut?.Invoke(); return false; }      // drop the connection mid-body
                 var n = (int)Math.Min(chunk, length - sent);
                 await s.WriteAsync(data.AsMemory((int)(start + sent), n));
                 sent += n;

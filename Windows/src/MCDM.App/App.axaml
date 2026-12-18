@@ -128,7 +128,9 @@
     <Style Selector="DataGridColumnHeader">
       <Setter Property="FontSize" Value="12" />
     </Style>
-    <Style Selector="DataGridRow:nth-child(even) /template/ Rectangle#BackgroundRectangle">
+    <!-- Not on selected rows: the stripe would hide the selection, so with several rows selected every other one
+         looked unselected (Victus, round 9: Ctrl+A). -->
+    <Style Selector="DataGridRow:nth-child(even):not(:selected) /template/ Rectangle#BackgroundRectangle">
       <Setter Property="Fill" Value="{DynamicResource RowAltBrush}" />
     </Style>
   </Application.Styles>

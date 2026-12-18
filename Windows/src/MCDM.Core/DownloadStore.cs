@@ -2,6 +2,7 @@ using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 
 namespace MCDM;
 
@@ -125,6 +126,15 @@ public sealed class DownloadStore
     /// Sites the extensions must leave to the browser for a few minutes (a download was just handed back to it).
     private readonly Dictionary<string, DateTime> browserBypass = new(StringComparer.Ordinal);
     private readonly Dictionary<Guid, (long Bytes, long Ticks)> samples = [];
+    /// How much of each download that has run since the app started is on the disk itself, no longer only in the
+    /// system's write cache (SegmentedDownloader.OnFlushed). This, not the live count, is what downloads.json says
+    /// of it: after a power failure the list must not claim bytes that never reached the disk, or the file would be
+    /// finished around a hole of zeros and nobody would notice. A download that is not in here has not run since
+    /// the list was read, and is as the list says.
+    private readonly Dictionary<Guid, (long Received, List<SegmentInfo> Segments)> flushed = [];
+    /// Downloads whose part file could not be flushed when they last stopped (SegmentedDownloader.OnFlushFailed):
+    /// their live count is not to be trusted, and the next start goes on from `flushed`.
+    private readonly HashSet<Guid> unflushed = [];
     private readonly Timer timer;
     private readonly string storePath;
     private int tickCount;
@@ -172,6 +182,17 @@ public sealed class DownloadStore
         Settings.OrganizeByCategory && !item.ExactDirectory ? Path.Combine(item.Directory, FileCategories.Detect(fileName, item.Kind).Label()) : item.Directory;
 
     public string DestinationPath(DownloadItem item) => Path.Combine(DestinationDirectory(item), item.FileName);
+
+    /// Another folder for a download that has not started: taken as it is (no category subfolder). False once
+    /// something has been fetched, since its part file is already in the old folder.
+    public bool SetDirectory(Guid id, string directory)
+    {
+        if (Find(id) is not { NotStarted: true } || string.IsNullOrWhiteSpace(directory)) return false;
+        Update(id, i => { i.Directory = directory; i.ExactDirectory = true; });
+        ScheduleSave();
+        RaiseChanged();
+        return true;
+    }
 
     public int ActiveCount => Items.Count(i => i.State.IsActive());
     public int UnfinishedCount => Items.Count(i => !i.IsFinished);
@@ -425,7 +446,30 @@ public sealed class DownloadStore
     private void StartFile(DownloadItem item)
     {
         var id = item.Id;
-        var resumable = item.SupportsRanges && item.TotalBytes > 0 && item.Segments.Count > 0 && File.Exists(item.PartPath);
+        // Its disk went away under this download when it last ran (the part file could not be flushed at the end): of
+        // what was counted then, only what had been flushed before is certain to have arrived there.
+        if (unflushed.Remove(id) && flushed.TryGetValue(id, out var onDisk))
+        {
+            item.ReceivedBytes = onDisk.Received;
+            item.Segments = onDisk.Segments.ToList();
+        }
+        var hasParts = item.SupportsRanges && item.TotalBytes > 0 && item.Segments.Count > 0;
+        // The unfinished file is on a disk that is not there right now (an external disk that is unplugged, a network
+        // folder that is offline). Starting over would throw away what is on it: say so and leave the parts alone.
+        if (hasParts && !File.Exists(item.PartPath) && MissingRoot(item.PartPath) is { } root)
+        {
+            Update(id, i =>
+            {
+                i.State = DownloadState.failed;
+                i.ErrorMessage = Loc.T("The disk or network folder this download is saved on was not found: {0}. What has been downloaded is kept: connect it and resume.", root);
+                i.Speed = 0;
+            });
+            ScheduleSave();
+            MainThread.Post(() => { PumpQueue(); QueueMayHaveEnded(); });
+            return;
+        }
+        // A part file of another length than the file is not the one the parts describe (see PartFileMatches).
+        var resumable = hasParts && SegmentedDownloader.PartFileMatches(item.PartPath, item.TotalBytes);
         var connections = item.RequestedSegments > 0 ? item.RequestedSegments : Settings.SegmentCount;
         // A server that accepted fewer connections last time gets that many from the start.
         if (Settings.ConnectionLimit(item.Url, DateTime.UtcNow) is { } accepted) connections = Math.Min(connections, accepted);
@@ -459,13 +503,26 @@ public sealed class DownloadStore
             if (Current()) Update(id, i => { i.Note = Loc.T("the file on the server had changed, downloaded again from the start"); i.History.Clear(); });
         });
         dl.OnFinish = error => MainThread.Post(() => { if (Current()) HandleFinish(id, error); });
+        dl.OnFlushed = (received, segs) => MainThread.Post(() =>
+        {
+            if (!Current()) return;
+            flushed[id] = (received, segs.ToList());
+            // A running download is saved every few seconds (Tick). One that has just stopped is saved now: only
+            // now is all it fetched on the disk, and only now may the list say so.
+            if (!shutDown && Find(id) is { } i && !i.State.IsActive()) ScheduleSave();
+        });
+        dl.OnFlushFailed = () => MainThread.Post(() => { if (Current()) unflushed.Add(id); });
         downloaders[id] = dl;
+        // Starting over: nothing of the new part file is on the disk yet. Resuming: what the list says is, unless
+        // an earlier run in this session has left a more careful count.
+        if (!resumable) flushed[id] = (0L, new List<SegmentInfo>());
+        else if (!flushed.ContainsKey(id)) flushed[id] = (item.ReceivedBytes, item.Segments.ToList());
         Update(id, i =>
         {
             i.State = resumable ? DownloadState.downloading : DownloadState.probing;
             i.ErrorMessage = null;
             i.Speed = 0;
-            i.Note = null;
+            i.Note = hasParts && !resumable ? Loc.T("the unfinished file on the disk was missing or damaged, downloaded again from the start") : null;
             if (!resumable) { i.ReceivedBytes = 0; i.Segments = []; i.History.Clear(); }
         });
         dl.Start();
@@ -519,6 +576,9 @@ public sealed class DownloadStore
                 var dest = FileNames.UniqueDestination(Path.Combine(destDir, item.FileName));
                 File.Move(item.PartPath, dest);
                 Shell.MarkAsDownloaded(dest, item.Url, item.Headers.GetValueOrDefault("Referer"));
+                flushed.Remove(id);         // the whole file was flushed before it was reported finished
+                unflushed.Remove(id);
+                ForgetCredentials(item);
                 item.FileName = Path.GetFileName(dest);
                 item.FinalPath = dest;
                 item.State = DownloadState.completed;
@@ -645,6 +705,39 @@ public sealed class DownloadStore
 
     // ---- Video (yt-dlp) ----
 
+    private const long YtDlpCheckInterval = 12 * 60 * 60 * 1000L;
+    /// When yt-dlp was last checked for a newer release in this session (Environment.TickCount64).
+    private long? ytDlpCheckedAt;
+    private bool ytDlpChecking;
+    /// Videos waiting for that check (and the install it may lead to).
+    private readonly HashSet<Guid> updateWaiters = [];
+
+    private async void UpdateYtDlpIfNewer()
+    {
+        try
+        {
+            if (await ToolInstaller.LatestYtDlpLookup().ConfigureAwait(true) is { } latest
+                && VideoDownloader.LocateYtDlp(Settings.YtdlpPath) is { } exe
+                && await Task.Run(() => VideoDownloader.Version(exe)).ConfigureAwait(true) is { Length: > 0 } current
+                && ToolInstaller.IsNewer(latest, current))
+            {
+                foreach (var id in updateWaiters) Update(id, i => i.Stage = Loc.T("Updating yt-dlp…"));
+                while (ToolInstaller.Shared.Busy) await Task.Delay(500).ConfigureAwait(true);
+                await ToolInstaller.YtDlpUpdate().ConfigureAwait(true);      // a failure leaves the copy there was
+            }
+        }
+        catch { }
+        finally
+        {
+            ytDlpCheckedAt = Environment.TickCount64;
+            ytDlpChecking = false;
+            var waiting = updateWaiters.ToList();
+            updateWaiters.Clear();
+            foreach (var id in waiting)
+                if (Find(id) is { State: DownloadState.downloading } item) StartVideo(item);
+        }
+    }
+
     private void StartVideo(DownloadItem item)
     {
         var id = item.Id;
@@ -674,6 +767,24 @@ public sealed class DownloadStore
                 i.ErrorMessage = Loc.T("yt-dlp not found. Use “Install yt-dlp” in Settings ▸ Video.");
             });
             MainThread.Post(() => { PumpQueue(); QueueMayHaveEnded(); });
+            return;
+        }
+        // A newer yt-dlp release is installed before the video starts: an outdated one is the most common reason a
+        // video download fails. Checked at most every 12 hours; a check or install that fails never holds the video up.
+        if (Settings.AutoUpdateYtDlp && string.IsNullOrWhiteSpace(Settings.YtdlpPath) && ToolInstaller.Manages(exe)
+            && (ytDlpCheckedAt is not { } at || Environment.TickCount64 - at >= YtDlpCheckInterval))
+        {
+            Update(id, i =>
+            {
+                i.State = DownloadState.downloading; i.ErrorMessage = null; i.Speed = 0;
+                i.Stage = Loc.T("Checking for yt-dlp updates…");
+            });
+            updateWaiters.Add(id);
+            if (!ytDlpChecking)
+            {
+                ytDlpChecking = true;
+                MainThread.Post(UpdateYtDlpIfNewer);
+            }
             return;
         }
         if (item.FormatArgs == null && Settings.AskVideoQuality && Settings.VideoFormat.Trim().Length == 0 && !formatDecided.Contains(id))
@@ -910,6 +1021,7 @@ public sealed class DownloadStore
             item.Speed = 0;
             item.Stage = "";
             item.WorkingPath = null;
+            ForgetCredentials(item);
             if (error != null) item.Log += "→ " + error.Message + "\n";
             foreach (var f in files) Shell.MarkAsDownloaded(f, item.Url, null);
             if (item.Playlist && files.Count > 0)
@@ -1065,6 +1177,7 @@ public sealed class DownloadStore
         if (downloaders.TryGetValue(id, out var dl)) dl.Stop();
         if (videoProcesses.Remove(id, out var p)) VideoDownloader.Kill(p);
         toolWaiters.Remove(id);
+        updateWaiters.Remove(id);
         StopFormatQuestion(id);
         StopConfirmation(id);
         ScheduleSave();
@@ -1089,9 +1202,12 @@ public sealed class DownloadStore
     {
         var item = Find(id);
         if (item == null || item.State == DownloadState.completed) return;
-        if (downloaders.Remove(id, out var dl)) dl.Stop();
+        if (downloaders.Remove(id, out var dl)) dl.Stop(discard: true);
+        flushed.Remove(id);
+        unflushed.Remove(id);
         if (videoProcesses.Remove(id, out var p)) VideoDownloader.Kill(p);
         toolWaiters.Remove(id);
+        updateWaiters.Remove(id);
         StopFormatQuestion(id);
         StopConfirmation(id);
         TryDelete(item.PartPath);
@@ -1118,9 +1234,12 @@ public sealed class DownloadStore
             Shell.MoveToRecycleBin(item.FinalPath!);
             if (FileNames.Exists(item.FinalPath)) return;
         }
-        if (downloaders.Remove(id, out var dl)) dl.Stop();
+        if (downloaders.Remove(id, out var dl)) dl.Stop(discard: true);
+        flushed.Remove(id);
+        unflushed.Remove(id);
         if (videoProcesses.Remove(id, out var p)) VideoDownloader.Kill(p);
         toolWaiters.Remove(id);
+        updateWaiters.Remove(id);
         toolsAsked.Remove(id);
         toolNotes.Remove(id);
         StopFormatQuestion(id);
@@ -1177,7 +1296,18 @@ public sealed class DownloadStore
     {
         timer.Dispose();
         Settings.PropertyChanged -= OnSettingsChanged;
+        shutDown = true;
         PauseAll();
+        // What the list is about to say of the downloads that were running has to be on the disk first. Their own last
+        // flush reports come after this, or never when the app is closing, so their part files are flushed here; the
+        // list then says what was last counted. Where the flush fails, now or when the download stopped (the disk is
+        // gone), the last report stands.
+        foreach (var id in flushed.Keys.ToList())
+        {
+            var item = Find(id);
+            var resumable = item != null && item.Kind == DownloadKind.file && item.State != DownloadState.completed && item.Segments.Count > 0;
+            if (!resumable || (!unflushed.Contains(id) && SegmentedDownloader.TryFlushToDisk(item!.PartPath))) flushed.Remove(id);
+        }
         Save();
     }
 
@@ -1212,6 +1342,7 @@ public sealed class DownloadStore
                     dirty = true;
                 }
         if (activeIds.Count > 0 && tickCount % 10 == 0) Save();     // segment state goes to disk every 5 s
+        if (listUnread && tickCount % 4 == 0) AdoptUnreadList();     // asked for again every 2 s until it can be read
         if (dirty) RaiseChanged();
     }
 
@@ -1219,24 +1350,182 @@ public sealed class DownloadStore
 
     private static readonly JsonSerializerOptions json = new() { WriteIndented = false };
 
+    /// The list as it was before the last save: what Load falls back on when the list itself is missing or damaged.
+    private string BackupPath => storePath + ".bak";
+
+    /// The list file is there but could not be opened when the app started (another program held it). Nothing is
+    /// written over it until it has been read after all (AdoptUnreadList); its downloads join the list then.
+    private bool listUnread;
+    private long unreadSince;
+    /// Shutdown has run: it saves the list itself, and the flush reports that arrive after it ask for no save of
+    /// their own.
+    private bool shutDown;
+    /// Sign-in data was taken off a row (ForgetCredentials): the backup of the list still has it.
+    private bool scrubBackup;
+
+    private enum ListFile { Missing, Read, Unreadable, Damaged }
+
     private void Load()
+    {
+        if (TryLoad(attempts: 10, giveUp: false)) return;
+        listUnread = true;
+        unreadSince = Environment.TickCount64;
+    }
+
+    /// True once the list on the disk has been dealt with and may be written over.
+    private bool AdoptUnreadList()
+    {
+        if (!listUnread) return true;
+        // Not for ever: a list that stays closed to the app would keep it from saving anything at all.
+        if (!TryLoad(attempts: 1, giveUp: Environment.TickCount64 - unreadSince >= 60_000)) return false;
+        listUnread = false;
+        dirty = true;
+        return true;
+    }
+
+    /// Brings in the list from the disk, or the backup of it when the list is missing or damaged. False: the list is
+    /// there and could not be opened, and has to be asked for again (`giveUp`: no longer; it is set aside instead).
+    private bool TryLoad(int attempts, bool giveUp)
+    {
+        var state = ReadList(storePath, attempts, out var list);
+        if (state == ListFile.Unreadable && !(giveUp && SetAside())) return false;
+        // A list that is not one (blanked or cut short by a power failure, a failing disk) is kept under another
+        // name: the next save does not write over it, and somebody can still look at it.
+        if (state == ListFile.Damaged) SetAside();
+        var asItStood = state == ListFile.Read;
+        if (!asItStood && ReadList(BackupPath, attempts, out var backup) == ListFile.Read) list = backup;
+        foreach (var item in list)
+        {
+            try
+            {
+                if (item != null && Find(item.Id) == null && Restore(item)) Items.Add(item);
+            }
+            catch { asItStood = false; }
+        }
+        // Part files without a row are deleted only when the list was read as it stood. After any doubt (no list,
+        // a backup's list, a row that could not be read, a list set aside not long ago) such a part file may well
+        // belong to a download that is merely missing from the list, and deleting it is what cannot be undone.
+        if (asItStood && !SetAsideLately()) CleanupOrphanParts();
+        if (scrubBackup) ScheduleSave();
+        return true;
+    }
+
+    /// Reads one list file. Unreadable: it is there and could not be opened (asked `attempts` times, a tenth of a
+    /// second apart: virus scanners and backup programs hold a file for a moment). Damaged: it was read and is not
+    /// a list.
+    private static ListFile ReadList(string path, int attempts, out List<DownloadItem> list)
+    {
+        list = [];
+        var text = "";
+        for (int attempt = 1; ; attempt++)
+        {
+            try
+            {
+                if (!File.Exists(path)) return ListFile.Missing;
+                text = File.ReadAllText(path);
+                break;
+            }
+            catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException)
+            {
+                return ListFile.Missing;
+            }
+            catch
+            {
+                if (attempt >= attempts) return ListFile.Unreadable;
+                Thread.Sleep(100);
+            }
+        }
+        try
+        {
+            if (JsonSerializer.Deserialize<List<DownloadItem>>(text, json) is not { } read) return ListFile.Damaged;
+            list = read;
+            return ListFile.Read;
+        }
+        catch
+        {
+            return ListFile.Damaged;
+        }
+    }
+
+    /// A row as it comes from the file: nothing runs yet. False for one that cannot be used.
+    private bool Restore(DownloadItem item)
+    {
+        if (item.State.IsActive() || item.State == DownloadState.queued) item.State = DownloadState.paused;
+        item.Headers = new Dictionary<string, string>(item.Headers ?? [], StringComparer.OrdinalIgnoreCase);
+        item.Segments ??= [];
+        if (Links.ParseHttp(item.Url) == null) return false;
+        if (item.State == DownloadState.completed) ForgetCredentials(item);     // lists written by earlier versions kept them
+        return true;
+    }
+
+    /// Moves the list file out of the way, under a name that says when ("downloads.json.unread-20261203-031500").
+    /// False when it could be neither moved nor copied.
+    private bool SetAside()
+    {
+        var aside = storePath + ".unread-" + DateTime.Now.ToString(AsideStamp, System.Globalization.CultureInfo.InvariantCulture);
+        try { File.Move(storePath, aside, true); return true; }
+        catch { }
+        try { File.Copy(storePath, aside, true); return true; }
+        catch { return false; }
+    }
+
+    private const string AsideStamp = "yyyyMMdd-HHmmss";
+
+    /// A list was set aside within the last 30 days: rows may be missing from the list that took its place, and their
+    /// part files are what a repaired list would go on from. Lists set aside before that are deleted: they may hold
+    /// the cookies of downloads that were never finished, and after a month nobody is going to repair from them.
+    private bool SetAsideLately()
     {
         try
         {
-            if (!File.Exists(storePath)) return;
-            var list = JsonSerializer.Deserialize<List<DownloadItem>>(File.ReadAllText(storePath), json);
-            if (list == null) return;
-            foreach (var item in list)
+            var dir = Path.GetDirectoryName(storePath);
+            if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return false;
+            var since = DateTime.Now.AddDays(-30);
+            var lately = false;
+            foreach (var f in Directory.EnumerateFiles(dir, Path.GetFileName(storePath) + ".unread-*").ToList())
             {
-                if (item.State.IsActive() || item.State == DownloadState.queued) item.State = DownloadState.paused;
-                item.Headers = new Dictionary<string, string>(item.Headers ?? [], StringComparer.OrdinalIgnoreCase);
-                item.Segments ??= [];
-                if (Links.ParseHttp(item.Url) == null) continue;
-                Items.Add(item);
+                if (f.Length < AsideStamp.Length || !DateTime.TryParseExact(f[^AsideStamp.Length..], AsideStamp,
+                        System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out var at)) continue;
+                if (at > since) lately = true;
+                else TryDelete(f);
             }
-            CleanupOrphanParts();
+            return lately;
+        }
+        catch { return true; }
+    }
+
+    /// A finished download does not need its sign-in again (a new request for the same file brings its own): the
+    /// cookies the browser sent for it stay neither in downloads.json nor in the cookies folder.
+    private void ForgetCredentials(DownloadItem item)
+    {
+        var names = item.Headers.Keys.Where(SegmentedDownloader.IsCredentialHeader).ToList();
+        if (names.Count == 0 && item.CookieFile == null) return;
+        scrubBackup = true;
+        foreach (var name in names) item.Headers.Remove(name);
+        if (item.CookieFile is not { } file) return;
+        item.CookieFile = null;
+        // Only a file the app wrote itself (WriteCookieFile): the path comes from the list file.
+        try
+        {
+            if (string.Equals(Path.GetDirectoryName(Path.GetFullPath(file)), Path.GetFullPath(AppPaths.CookiesDir), StringComparison.OrdinalIgnoreCase))
+                TryDelete(file);
         }
         catch { }
+    }
+
+    /// Tests stand in for a disk that is not there.
+    internal static Func<string, bool> RootExists { get; set; } = Directory.Exists;
+
+    /// The drive or network share `path` is on, when that cannot be reached right now; null when it can (or when
+    /// there is no telling).
+    internal static string? MissingRoot(string path)
+    {
+        try
+        {
+            var root = Path.GetPathRoot(Path.GetFullPath(path));
+            return string.IsNullOrEmpty(root) || RootExists(root) ? null : root;
+        }
+        catch { return null; }
     }
 
     /// Deletes `.dm-<id>.part` files left behind by downloads that are no longer in the list.
@@ -1253,16 +1542,64 @@ public sealed class DownloadStore
         catch { }
     }
 
-    private void Save()
+    /// Internal for the tests, which look at the file right after.
+    internal void Save()
     {
+        if (!AdoptUnreadList()) return;
         try
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(storePath)!);
-            var tmp = storePath + ".tmp";
-            File.WriteAllText(tmp, JsonSerializer.Serialize(Items.ToList(), json));
-            File.Move(tmp, storePath, true);
+            WriteList();
+            // The cookies of a download that has just finished are gone from the list, but the backup is the list
+            // from before: written once more, the list without them is the backup too.
+            if (scrubBackup)
+            {
+                scrubBackup = false;
+                WriteList();
+            }
         }
         catch { }
+    }
+
+    private void WriteList()
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(storePath)!);
+        var tmp = storePath + ".tmp";
+        // Written out and forced onto the disk before it takes the list's place: a rename can survive a power
+        // failure that the content did not, and the list would come back as a file of zeros.
+        using (var stream = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
+        {
+            stream.Write(Serialize());
+            stream.Flush(flushToDisk: true);
+        }
+        if (!File.Exists(storePath))
+        {
+            File.Move(tmp, storePath);
+            return;
+        }
+        try
+        {
+            // One step for the file system; the list it replaces stays as the backup.
+            File.Replace(tmp, storePath, BackupPath, ignoreMetadataErrors: true);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
+        {
+            File.Move(tmp, storePath, true);        // a file system that cannot swap with a backup: without one
+        }
+    }
+
+    /// The list as it goes to the disk: of a download that has run, only what has been flushed (see `flushed`).
+    /// The rows themselves are not touched: they go on showing what has arrived.
+    private byte[] Serialize()
+    {
+        var items = Items.ToList();
+        var list = JsonSerializer.SerializeToNode(items, json)!.AsArray();
+        for (int n = 0; n < items.Count; n++)
+        {
+            if (!flushed.TryGetValue(items[n].Id, out var onDisk) || list[n] is not JsonObject row) continue;
+            row[nameof(DownloadItem.ReceivedBytes)] = onDisk.Received;
+            row[nameof(DownloadItem.Segments)] = JsonSerializer.SerializeToNode(onDisk.Segments, json);
+        }
+        return Encoding.UTF8.GetBytes(list.ToJsonString(json));
     }
 
     private void ScheduleSave()

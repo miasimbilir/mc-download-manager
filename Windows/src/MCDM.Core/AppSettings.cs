@@ -39,6 +39,7 @@ public sealed class AppSettings : INotifyPropertyChanged
     private bool videoSubtitles;
     private string subtitleLanguages = DefaultSubtitleLanguages;
     private bool checkForUpdates = true;
+    private bool autoUpdateYtDlp = true;
     private string skippedVersion = "";
     private DateTime lastUpdateCheck;
     private bool? startWithWindows;
@@ -189,6 +190,8 @@ public sealed class AppSettings : INotifyPropertyChanged
     }
 
     public bool CheckForUpdates { get => checkForUpdates; set => Set(ref checkForUpdates, value); }
+    /// Before a video download, a newer yt-dlp release is installed first (only the copy the app itself manages).
+    public bool AutoUpdateYtDlp { get => autoUpdateYtDlp; set => Set(ref autoUpdateYtDlp, value); }
     /// "Skip This Version": this release is not offered again (a later one is).
     public string SkippedVersion { get => skippedVersion; set => Set(ref skippedVersion, value ?? ""); }
     public DateTime LastUpdateCheck { get => lastUpdateCheck; set => Set(ref lastUpdateCheck, value); }

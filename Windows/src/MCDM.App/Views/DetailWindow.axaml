@@ -28,16 +28,22 @@
         <TextBlock Grid.Row="1" Grid.Column="1" x:Name="StatusText" />
         <TextBlock Grid.Row="2" Classes="k" Text="{l:T 'File size'}" />
         <TextBlock Grid.Row="2" Grid.Column="1" x:Name="SizeText" />
-        <TextBlock Grid.Row="3" Classes="k" Text="{l:T 'Downloaded'}" />
+        <TextBlock Grid.Row="3" Classes="k" x:Name="DownloadedKey" Text="{l:T 'Downloaded'}" />
         <TextBlock Grid.Row="3" Grid.Column="1" x:Name="DownloadedText" />
-        <TextBlock Grid.Row="4" Classes="k" Text="{l:T 'Transfer rate'}" />
+        <TextBlock Grid.Row="4" Classes="k" x:Name="RateKey" Text="{l:T 'Transfer rate'}" />
         <TextBlock Grid.Row="4" Grid.Column="1" x:Name="RateText" />
-        <TextBlock Grid.Row="5" Classes="k" Text="{l:T 'Time left'}" />
+        <TextBlock Grid.Row="5" Classes="k" x:Name="EtaKey" Text="{l:T 'Time left'}" />
         <TextBlock Grid.Row="5" Grid.Column="1" x:Name="EtaText" />
-        <TextBlock Grid.Row="6" Classes="k" Text="{l:T 'Resume capability'}" />
+        <TextBlock Grid.Row="6" Classes="k" x:Name="ResumeKey" Text="{l:T 'Resume capability'}" />
         <TextBlock Grid.Row="6" Grid.Column="1" x:Name="ResumeText" />
         <TextBlock Grid.Row="7" Classes="k" Text="{l:T 'Save to'}" />
-        <TextBlock Grid.Row="7" Grid.Column="1" x:Name="SaveText" />
+        <Grid Grid.Row="7" Grid.Column="1" ColumnDefinitions="*,Auto">
+          <!-- Not PathSegmentEllipsis: Avalonia's path trimming throws inside rendering (ShapedTextRun.Split(0),
+               "length must be greater than zero") for some names and takes the app down (Victus, round 9: a playlist). -->
+          <TextBlock x:Name="SaveText" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+          <!-- Before anything has been fetched, the download can still go to another folder. -->
+          <Button Grid.Column="1" x:Name="ChangeFolder" Content="{l:T 'Choose…'}" Margin="10,0,0,0" Padding="10,2" />
+        </Grid>
       </Grid>
 
       <!-- The speed from the start sits right on the bar of parts (one bar: the parts are the progress). -->

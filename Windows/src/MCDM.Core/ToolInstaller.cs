@@ -51,6 +51,63 @@ public sealed class ToolInstaller : INotifyPropertyChanged
     public const string FfmpegDownloadSize = "~86 MB";
 
     public static string UserYtDlpPath => Path.Combine(AppPaths.BinDir, AppPaths.Exe("yt-dlp"));
+
+    /// The yt-dlp the app put there itself (its data folder, or tools\ beside an install from before 2.2.2): the one it
+    /// may replace with a newer release. A path the user chose, or one on PATH, is theirs and left alone.
+    public static bool Manages(string? path)
+    {
+        if (string.IsNullOrEmpty(path)) return false;
+        try
+        {
+            var full = Path.GetFullPath(path);
+            return string.Equals(full, Path.GetFullPath(UserYtDlpPath), StringComparison.OrdinalIgnoreCase)
+                || string.Equals(Path.GetDirectoryName(full), Path.GetFullPath(AppPaths.BundledToolsDir).TrimEnd(Path.DirectorySeparatorChar), StringComparison.OrdinalIgnoreCase);
+        }
+        catch { return false; }
+    }
+
+    /// The version of the latest yt-dlp release, from where GitHub's "latest release" page sends on to (no API, so no
+    /// rate limit). Null when it cannot be told (offline, GitHub down). Tests put a stand-in here.
+    internal static Func<Task<string?>> LatestYtDlpLookup { get; set; } = LookUpLatestYtDlpAsync;
+
+    /// What installs a newer yt-dlp; tests put a stand-in here.
+    internal static Func<Task<(string? Version, Exception? Error)>> YtDlpUpdate { get; set; } = () => Shared.InstallOrUpdateYtDlpAsync();
+
+    private static readonly HttpClient noRedirect = new(new HttpClientHandler { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(15) };
+
+    private static async Task<string?> LookUpLatestYtDlpAsync()
+    {
+        try
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Head, "https://github.com/yt-dlp/yt-dlp/releases/latest");
+            req.Headers.TryAddWithoutValidation("User-Agent", DownloadStore.DefaultUserAgent);
+            using var resp = await noRedirect.SendAsync(req).ConfigureAwait(false);
+            var location = resp.Headers.Location?.ToString() ?? "";
+            var m = Regex.Match(location, @"/tag/v?(\d+(?:\.\d+)+)/?$");
+            return m.Success ? m.Groups[1].Value : null;
+        }
+        catch { return null; }
+    }
+
+    /// yt-dlp numbers its releases by date ("2026.11.23", sometimes with a fourth part): compared part by part.
+    public static bool IsNewer(string latest, string current)
+    {
+        static long[]? Parts(string v)
+        {
+            var p = v.Trim().TrimStart('v').Split('.');
+            var n = new long[p.Length];
+            for (int i = 0; i < p.Length; i++) if (!long.TryParse(p[i], System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out n[i])) return null;
+            return n;
+        }
+        if (Parts(latest) is not { } a || Parts(current) is not { } b) return false;
+        for (int i = 0; i < Math.Max(a.Length, b.Length); i++)
+        {
+            var x = i < a.Length ? a[i] : 0;
+            var y = i < b.Length ? b[i] : 0;
+            if (x != y) return x > y;
+        }
+        return false;
+    }
     public static string UserDenoPath => Path.Combine(AppPaths.BinDir, AppPaths.Exe("deno"));
     public static string FfmpegDir => Path.Combine(AppPaths.BinDir, "ffmpeg");
 

@@ -79,6 +79,9 @@ public sealed class PromptWindow : Window
         {
             w.WindowStartupLocation = WindowStartupLocation.CenterOwner;
             w.ShowInTaskbar = false;
+            // Otherwise the keyboard could stay with the owner's list, and Enter and Escape would not reach the question.
+            w.Focusable = true;
+            w.Opened += (_, _) => w.Focus();
             await w.ShowDialog(owner);
         }
         else

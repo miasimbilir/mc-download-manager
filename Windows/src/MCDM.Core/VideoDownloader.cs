@@ -116,8 +116,23 @@ public static class VideoDownloader
         }
         catch
         {
-            return item ?? site;
+            // No copy (a full disk): the video goes without cookies rather than with the files themselves, which yt-dlp
+            // would write over when it ends.
+            return null;
         }
+    }
+
+    /// Cookie copies of runs that never got to delete theirs (the app was closed or ended while yt-dlp was running).
+    /// They hold sign-in cookies and nothing reads them again. Called once when the app starts, before any run.
+    public static void CleanUpCookieCopies()
+    {
+        try
+        {
+            if (!Directory.Exists(AppPaths.CookiesDir)) return;
+            foreach (var f in Directory.EnumerateFiles(AppPaths.CookiesDir, "merged-*.txt"))
+                try { File.Delete(f); } catch { }
+        }
+        catch { }
     }
 
     public readonly record struct Progress(long Downloaded, long Total, double Speed);
@@ -220,6 +235,9 @@ public static class VideoDownloader
             : Path.Combine(outputDir, $"%(title).150B [%(id)s]{tag}.%(ext)s");
         var args = new List<string>
         {
+            // The app sets every option itself: a yt-dlp.conf of the user's own (or one left beside the download) could
+            // skip the video (--download-archive) or run a command (--exec) behind its back.
+            "--ignore-config",
             "--newline", options.Playlist ? "--yes-playlist" : "--no-playlist", "--no-colors", "--progress", "--no-simulate", "--no-mtime", "--no-quiet",
             "--encoding", "utf-8",
             // The limit counts per connection, so a limited download uses one.
@@ -263,7 +281,10 @@ public static class VideoDownloader
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             RedirectStandardInput = true,
-            WorkingDirectory = outputDir,
+            // Not the download folder: yt-dlp reads a "yt-dlp.conf" from the folder it is started in (any option,
+            // --exec among them), and Windows looks there for DLLs. A file that was downloaded must not be able to
+            // steer the next video. The output template is an absolute path, so the files still go to outputDir.
+            WorkingDirectory = AppPaths.DataDir,
         };
         foreach (var a in BuildArguments(url, outputDir, formatArgs, headers, merged, LocateFfmpeg(), LocateDeno(), options))
             psi.ArgumentList.Add(a);

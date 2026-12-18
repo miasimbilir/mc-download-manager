@@ -124,8 +124,12 @@ public static class VideoFormats
             UseShellExecute = false, CreateNoWindow = true,
             RedirectStandardOutput = true, RedirectStandardError = true, RedirectStandardInput = true,
             StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8,
+            // Not the folder the app itself was started in (a portable copy may sit in Downloads): see VideoDownloader.Run.
+            WorkingDirectory = AppPaths.DataDir,
         };
-        var args = new List<string>(mode) { "--no-warnings", "--encoding", "utf-8" };
+        var args = new List<string> { "--ignore-config" };      // as VideoDownloader.BuildArguments
+        args.AddRange(mode);
+        args.AddRange(["--no-warnings", "--encoding", "utf-8"]);
         if (headers.TryGetValue("User-Agent", out var ua) && ua.Length > 0) args.AddRange(["--user-agent", ua]);
         if (headers.TryGetValue("Referer", out var referer) && referer.Length > 0) args.AddRange(["--referer", referer]);
         if (cookies != null) args.AddRange(["--cookies", cookies]);

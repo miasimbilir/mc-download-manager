@@ -14,7 +14,7 @@ public class AskTests
         public Func<DownloadItem, DuplicateDecision> Duplicate = _ => DuplicateDecision.Cancel;
         public readonly List<DownloadItem> AskedDownload = [], AskedDuplicate = [];
         public readonly List<Guid> Shown = [];
-        public readonly List<QueueEndAction> Finished = [];
+        public readonly List<QueueEndAction> Finished = [], Skipped = [];
 
         public void ShowDetail(Guid id) => Shown.Add(id);
         public void DetailCompleted(Guid id, bool autoClose) { }
@@ -22,8 +22,10 @@ public class AskTests
         public Task<(bool Install, bool DontAskAgain)> AskInstallToolsAsync(IReadOnlyList<string> tools) => Task.FromResult((false, false));
         public Task<VideoFormatAnswer?> AskVideoFormatAsync(DownloadItem item, VideoInfo info) => Task.FromResult<VideoFormatAnswer?>(VideoFormatAnswer.Default);
         public Task<DownloadAnswer> AskDownloadAsync(DownloadItem item) { AskedDownload.Add(item); return Download(item); }
-        public Task<DuplicateDecision> AskDuplicateAsync(DownloadItem existing) { AskedDuplicate.Add(existing); return Task.FromResult(Duplicate(existing)); }
+        public Task<DuplicateDecision>? DuplicateAnswer;
+        public Task<DuplicateDecision> AskDuplicateAsync(DownloadItem existing) { AskedDuplicate.Add(existing); return DuplicateAnswer ?? Task.FromResult(Duplicate(existing)); }
         public void QueueFinished(QueueEndAction action) => Finished.Add(action);
+        public void QueueEndSkipped(QueueEndAction action) => Skipped.Add(action);
     }
 
     private static StoreTests.Rig Rig(Asker ui, Action<AppSettings>? configure = null) =>
@@ -318,9 +320,9 @@ public class AskTests
         // Two in a row: nothing after the first (one is still waiting), sleep after the second.
         server.ChunkDelayMs = 0;
         var a = rig.Add(server.Url("/file?a"));
-        var b = rig.Add(server.Url("/missing"));
+        var b = rig.Add(server.Url("/file?b"));
         await rig.Wait(a, DownloadState.completed);
-        await rig.Wait(b, DownloadState.failed);                    // a failure ends the queue just as well
+        await rig.Wait(b, DownloadState.completed);
         await Setup.Until(() => ui.Finished.Count > 0, what: "the queue-end action");
         Assert.Equal([QueueEndAction.Sleep], ui.Finished);
         Assert.Equal(QueueEndAction.None, rig.On(s => s.WhenDone));
@@ -330,5 +332,52 @@ public class AskTests
         await rig.Wait(c, DownloadState.completed);
         await Task.Delay(150);
         Assert.Single(ui.Finished);
+    }
+
+    [Fact]
+    public async Task A_failed_download_in_the_queue_leaves_the_computer_on_and_says_why()
+    {
+        using var server = new TestServer(100_000);
+        var ui = new Asker();
+        using var rig = new StoreTests.Rig(s => s.MaxConcurrent = 1, ui);
+        var before = rig.Add(server.Url("/missing?before"));
+        await rig.Wait(before, DownloadState.failed);               // failed before the choice: seen, and does not count
+        rig.On(s => s.WhenDone = QueueEndAction.Shutdown);
+        var good = rig.Add(server.Url("/file?good"));
+        await rig.Wait(good, DownloadState.completed);
+        await Setup.Until(() => ui.Finished.Count > 0, what: "the queue-end action");
+        Assert.Empty(ui.Skipped);
+
+        rig.On(s => s.WhenDone = QueueEndAction.Shutdown);
+        var a = rig.Add(server.Url("/file?a"));
+        var b = rig.Add(server.Url("/missing?b"));
+        await rig.Wait(a, DownloadState.completed);
+        await rig.Wait(b, DownloadState.failed);
+        await Setup.Until(() => ui.Skipped.Count > 0, what: "the skipped queue-end action");
+        Assert.Equal([QueueEndAction.Shutdown], ui.Skipped);
+        Assert.Single(ui.Finished);                                 // only the first one
+        Assert.Equal(QueueEndAction.None, rig.On(s => s.WhenDone)); // a one-off either way
+    }
+
+    [Fact]
+    public async Task An_open_question_holds_the_queue_end_action_until_it_is_answered()
+    {
+        using var server = new TestServer(100_000);
+        var answer = new TaskCompletionSource<DuplicateDecision>();
+        var ui = new Asker { DuplicateAnswer = answer.Task };
+        using var rig = Rig(ui);
+        var first = FromBrowser(rig, server.Url("/file?first"));
+        await rig.Wait(first, DownloadState.completed);
+        rig.On(s => s.WhenDone = QueueEndAction.Sleep);
+        FromBrowser(rig, server.Url("/file?first"));               // "downloaded before": the question is open
+        await Setup.Until(() => ui.AskedDuplicate.Count == 1, what: "the question");
+        // Something else ends meanwhile: the action waits for the answer.
+        var other = rig.On(s => s.Add(new NewDownloadRequest(new Uri(server.Url("/file?other")))));
+        await rig.Wait(other, DownloadState.completed);
+        await Task.Delay(300);
+        Assert.Empty(ui.Finished);
+        answer.SetResult(DuplicateDecision.Cancel);
+        await Setup.Until(() => ui.Finished.Count > 0, what: "the queue-end action after the answer");
+        Assert.Equal([QueueEndAction.Sleep], ui.Finished);
     }
 }

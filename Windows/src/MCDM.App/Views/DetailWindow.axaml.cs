@@ -31,7 +31,7 @@ public partial class DetailWindow : Window
         PrimaryButton.Click += (_, _) =>
         {
             // Not started yet (waiting for a free slot, or added with "start immediately" off): start it now.
-            if (item.State == DownloadState.queued) app.Store.StartNow(item.Id);
+            if (item.State == DownloadState.queued || item.NotStarted) app.Store.StartNow(item.Id);
             else if (item.State is DownloadState.downloading or DownloadState.probing) app.Store.Pause(item.Id);
             else app.Store.Resume(item.Id);
         };
@@ -143,7 +143,8 @@ public partial class DetailWindow : Window
 
         ToggleDetails.Content = showDetails ? Loc.T("<< Hide Details") : Loc.T("Show Details >>");
         var running = item.State is DownloadState.downloading or DownloadState.probing or DownloadState.queued;
-        var waiting = item.State == DownloadState.queued;
+        // Nothing fetched yet ("Download Later", or paused before it began): there is nothing to resume (Victus, round 9).
+        var waiting = item.State == DownloadState.queued || item.NotStarted;
         PrimaryButton.Content = waiting ? Loc.T("Download") : running ? Loc.T("Pause") : Loc.T("Resume");
         PrimaryButton.Classes.Set("accent", !running || waiting);
         SecondaryButton.Content = running ? Loc.T("Cancel") : Loc.T("Remove from List");

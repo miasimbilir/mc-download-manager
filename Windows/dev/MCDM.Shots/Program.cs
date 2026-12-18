@@ -101,6 +101,16 @@ var wobble = new Random(3);
 for (int s = 0; s <= 110; s++) active.History.Add((8 + 30 * (1 - Math.Exp(-s / 14.0)) + wobble.NextDouble() * 1.2) * MB, active.Progress * s / 110);
 for (int s = 0; s <= 80; s++) paused.History.Add((9 + 4 * Math.Sin(s / 6.0) + wobble.NextDouble()) * MB, paused.Progress * s / 80);
 
+// SessionEnd reaches into Avalonia's lifetime by name: a new Avalonia that renames these would quietly bring back the
+// old way (the app ends at Windows' question), so the names are checked here.
+{
+    var bf = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic;
+    var lt = typeof(Avalonia.Controls.ApplicationLifetimes.ClassicDesktopStyleApplicationLifetime);
+    var ok = lt.GetField("_platformLifetimeEventsImpl", bf) != null && lt.GetMethod("OnShutdownRequested", bf) != null
+        && typeof(Avalonia.Platform.IPlatformLifetimeEventsImpl).GetEvent("ShutdownRequested", bf) != null;
+    Console.WriteLine($"CHECK session end: Avalonia's lifetime has what SessionEnd uses: {(ok ? "OK" : "FAILED")}");
+}
+
 foreach (var theme in new[] { ThemeVariant.Light, ThemeVariant.Dark })
 {
     app.RequestedThemeVariant = theme;
@@ -111,6 +121,12 @@ foreach (var theme in new[] { ThemeVariant.Light, ThemeVariant.Dark })
     Shot(new DetailWindow(app, video), "detail-video");
     Shot(new DetailWindow(app, paused), "detail-paused");
     Shot(new DetailWindow(app, queued), "detail-queued");
+    // "Download Later": paused before anything was fetched. Nothing to resume, so the button says what it does.
+    queued.State = DownloadState.paused;
+    var later = new DetailWindow(app, queued);
+    Shot(later, "detail-later", () =>
+        Console.WriteLine($"CHECK not started: the button says Download: {(later.FindControl<Button>("PrimaryButton")?.Content as string == Loc.T("Download") ? "OK" : "FAILED")}"));
+    queued.State = DownloadState.queued;
     Shot(new DetailWindow(app, done), "detail-done");
     Shot(new DetailWindow(app, failed), "detail-failed");
     Shot(new AddDownloadWindow(app), "add");

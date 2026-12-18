@@ -274,6 +274,25 @@ public class YtDlpUpdateTests
     }
 
     [Fact]
+    public async Task The_time_of_the_last_check_is_kept_so_a_new_start_does_not_check_again()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        Assert.Equal((0, 0), await Run("2026.12.10", "2026.11.23", s => s.LastYtDlpCheck = DateTime.UtcNow.AddHours(-1), videos: 1));
+        Assert.Equal((1, 1), await Run("2026.12.10", "2026.11.23", s => s.LastYtDlpCheck = DateTime.UtcNow.AddHours(-13), videos: 1));
+        // A time ahead of the clock (the clock was put back) does not stop checks for good.
+        Assert.Equal((1, 1), await Run("2026.12.10", "2026.11.23", s => s.LastYtDlpCheck = DateTime.UtcNow.AddDays(3), videos: 1));
+    }
+
+    [Fact]
+    public async Task A_check_is_written_down_in_the_settings()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        AppSettings? settings = null;
+        await Run("2026.11.23", "2026.11.23", s => settings = s, videos: 1);
+        Assert.InRange(DateTime.UtcNow - settings!.LastYtDlpCheck, TimeSpan.Zero, TimeSpan.FromMinutes(1));
+    }
+
+    [Fact]
     public void Only_the_apps_own_copy_is_managed()
     {
         Assert.True(ToolInstaller.Manages(ToolInstaller.UserYtDlpPath));

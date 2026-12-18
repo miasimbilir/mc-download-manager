@@ -70,6 +70,8 @@ public interface IStoreUi
     Task<DuplicateDecision> AskDuplicateAsync(DownloadItem existing) => Task.FromResult(DuplicateDecision.DownloadAgain);
     /// The last download ended and the user asked for the computer to sleep or shut down after that.
     void QueueFinished(QueueEndAction action) { }
+    /// The queue ended, but a download in it failed: the computer is left as it is, and the user is told why.
+    void QueueEndSkipped(QueueEndAction action) { }
     /// A file the app could not get (the server refused it): offer to download it in the browser instead.
     /// `site` is the site the download belongs to. Without a UI: leave it failed.
     Task<HandOffAnswer> AskHandOffAsync(DownloadItem item, string site) => Task.FromResult(HandOffAnswer.Close);
@@ -166,6 +168,9 @@ public sealed class DownloadStore
         {
             if (whenDone == value) return;
             whenDone = value;
+            // What had failed before the choice was made (and was seen then) does not count against it.
+            failedBefore = [.. Items.Where(i => i.State == DownloadState.failed).Select(i => i.Id)];
+            handedOff = false;
             RaiseChanged();
         }
     }
@@ -311,6 +316,7 @@ public sealed class DownloadStore
         Ui.AskDuplicateAsync(old).ContinueWith(t => MainThread.Post(() =>
         {
             duplicateQuestions.Remove(id);
+            MainThread.Post(QueueMayHaveEnded);     // once what the answer starts (if anything) is in the list
             switch (t.IsCompletedSuccessfully ? t.Result : DuplicateDecision.Cancel)
             {
                 case DuplicateDecision.Open: Open(old); break;
@@ -393,6 +399,7 @@ public sealed class DownloadStore
         if (!confirmations.Remove(id, out var cts)) return;
         try { cts.Cancel(); } catch { }
         if (Find(id) is { } item) item.AwaitingConfirmation = false;
+        MainThread.Post(QueueMayHaveEnded);     // that may have been the last thing the queue waited for
     }
 
     public int AddUrls(string text, DownloadKind kind, int? segments = null)
@@ -440,6 +447,7 @@ public sealed class DownloadStore
 
     private void StartItem(DownloadItem item)
     {
+        failedBefore.Remove(item.Id);
         if (item.Kind == DownloadKind.video) StartVideo(item); else StartFile(item);
     }
 
@@ -579,6 +587,7 @@ public sealed class DownloadStore
                 flushed.Remove(id);         // the whole file was flushed before it was reported finished
                 unflushed.Remove(id);
                 ForgetCredentials(item);
+                asItself.Remove(id);
                 item.FileName = Path.GetFileName(dest);
                 item.FinalPath = dest;
                 item.State = DownloadState.completed;
@@ -597,8 +606,14 @@ public sealed class DownloadStore
                 item.Touch();
             }
         }
+        else if (item.State is not (DownloadState.paused or DownloadState.cancelled) && TryAsItself(item, error))
+        {
+            StartFile(item);
+            return;
+        }
         else if (item.State is not (DownloadState.paused or DownloadState.cancelled))
         {
+            AsItselfFailed(item);
             item.State = DownloadState.failed;
             item.ErrorMessage = Describe(error);
             item.LastHttpStatus = (error as HttpStatusError)?.Status;
@@ -612,17 +627,57 @@ public sealed class DownloadStore
         RaiseChanged();
     }
 
+    /// The app's own name, for the one more try below.
+    public static string OwnUserAgent => $"MCDownloadManager/{AppInfo.Version}";
+    /// Downloads asked for once more under the app's own name, with the User-Agent they had before.
+    private readonly Dictionary<Guid, string?> asItself = [];
+
+    /// Some sites (w3.org) refuse a request that says it is a browser and does not send the rest of what a browser
+    /// sends, and serve the same file to a program that says what it is (Victus, round 9). A 403 before anything
+    /// arrived is asked once more that way.
+    private bool TryAsItself(DownloadItem item, Exception error)
+    {
+        if (error is not HttpStatusError { Status: 403 } || item.Kind != DownloadKind.file || item.ReceivedBytes > 0) return false;
+        var ua = item.Headers.GetValueOrDefault("User-Agent");
+        if (asItself.ContainsKey(item.Id) || ua == OwnUserAgent) return false;
+        asItself[item.Id] = ua;
+        item.Headers["User-Agent"] = OwnUserAgent;
+        return true;
+    }
+
+    /// That try did not help either: the download keeps the User-Agent it came with (a retry, the browser hand-off).
+    private void AsItselfFailed(DownloadItem item)
+    {
+        if (!asItself.Remove(item.Id, out var ua)) return;
+        if (ua == null) item.Headers.Remove("User-Agent"); else item.Headers["User-Agent"] = ua;
+    }
+
     /// Called when a download ended by itself (finished or failed, not paused by the user): if that was
     /// the last one and the user asked for it, the computer goes to sleep or shuts down.
+    /// Not when a download in the queue failed (the user would come back to a computer that is off and a file that is
+    /// not there), and not while a question waits for an answer: then it waits for that answer (Victus, round 9).
     private void QueueMayHaveEnded()
     {
         if (whenDone == QueueEndAction.None) return;
         if (Items.Any(i => i.State.IsActive() || i.State == DownloadState.queued)) return;
+        if (QuestionOpen) return;
         var action = whenDone;
         whenDone = QueueEndAction.None;
+        var failed = handedOff || Items.Any(i => i.State == DownloadState.failed && !failedBefore.Contains(i.Id));
         Save();
-        Ui.QueueFinished(action);
+        RaiseChanged();
+        if (failed) Ui.QueueEndSkipped(action);
+        else Ui.QueueFinished(action);
     }
+
+    /// Downloads that had already failed when "When done" was chosen.
+    private HashSet<Guid> failedBefore = [];
+    /// A download was handed to the browser since: it is still coming down there.
+    private bool handedOff;
+
+    /// A question about a download is waiting for the user ("download in the browser instead?", the one before a
+    /// download from the browser starts, "downloaded before").
+    private bool QuestionOpen => handOffAsking || handOffQueue.Count > 0 || confirmations.Count > 0 || duplicateQuestions.Count > 0;
 
     private static string Describe(Exception e)
     {
@@ -688,6 +743,7 @@ public sealed class DownloadStore
             }));
             return;
         }
+        QueueMayHaveEnded();        // the last question has been answered
     }
 
     /// Opens the download in the browser it came from (the default browser otherwise) and removes it from the
@@ -695,6 +751,7 @@ public sealed class DownloadStore
     public void HandOffToBrowser(Guid id)
     {
         if (Find(id) is not { Kind: DownloadKind.file } item) return;
+        if (whenDone != QueueEndAction.None) handedOff = true;
         var until = DateTime.UtcNow.AddMinutes(3);
         foreach (var key in new[] { Sites.Key(item.Host), Sites.Key(item.Referer) })
             if (key != null) browserBypass[key] = until;
@@ -705,9 +762,15 @@ public sealed class DownloadStore
 
     // ---- Video (yt-dlp) ----
 
-    private const long YtDlpCheckInterval = 12 * 60 * 60 * 1000L;
-    /// When yt-dlp was last checked for a newer release in this session (Environment.TickCount64).
-    private long? ytDlpCheckedAt;
+    private static readonly TimeSpan YtDlpCheckInterval = TimeSpan.FromHours(12);
+
+    /// No check for 12 hours after the last one (Settings.LastYtDlpCheck); a time ahead of the clock (it was put back)
+    /// counts as due.
+    private bool YtDlpCheckDue()
+    {
+        var since = DateTime.UtcNow - Settings.LastYtDlpCheck;
+        return since < TimeSpan.Zero || since >= YtDlpCheckInterval;
+    }
     private bool ytDlpChecking;
     /// Videos waiting for that check (and the install it may lead to).
     private readonly HashSet<Guid> updateWaiters = [];
@@ -729,7 +792,7 @@ public sealed class DownloadStore
         catch { }
         finally
         {
-            ytDlpCheckedAt = Environment.TickCount64;
+            Settings.LastYtDlpCheck = DateTime.UtcNow;
             ytDlpChecking = false;
             var waiting = updateWaiters.ToList();
             updateWaiters.Clear();
@@ -772,7 +835,7 @@ public sealed class DownloadStore
         // A newer yt-dlp release is installed before the video starts: an outdated one is the most common reason a
         // video download fails. Checked at most every 12 hours; a check or install that fails never holds the video up.
         if (Settings.AutoUpdateYtDlp && string.IsNullOrWhiteSpace(Settings.YtdlpPath) && ToolInstaller.Manages(exe)
-            && (ytDlpCheckedAt is not { } at || Environment.TickCount64 - at >= YtDlpCheckInterval))
+            && YtDlpCheckDue())
         {
             Update(id, i =>
             {
@@ -1242,6 +1305,7 @@ public sealed class DownloadStore
         updateWaiters.Remove(id);
         toolsAsked.Remove(id);
         toolNotes.Remove(id);
+        asItself.Remove(id);
         StopFormatQuestion(id);
         StopConfirmation(id);
         playlistPosition.Remove(id);
@@ -1298,10 +1362,15 @@ public sealed class DownloadStore
         Settings.PropertyChanged -= OnSettingsChanged;
         shutDown = true;
         PauseAll();
-        // What the list is about to say of the downloads that were running has to be on the disk first. Their own last
-        // flush reports come after this, or never when the app is closing, so their part files are flushed here; the
-        // list then says what was last counted. Where the flush fails, now or when the download stopped (the disk is
-        // gone), the last report stands.
+        FlushStoppedAndSave();
+    }
+
+    /// What the list is about to say of the downloads that were running has to be on the disk first. Their own last
+    /// flush reports come after this, or never when the app is closing, so their part files are flushed here; the
+    /// list then says what was last counted. Where the flush fails, now or when the download stopped (the disk is
+    /// gone), the last report stands.
+    private void FlushStoppedAndSave()
+    {
         foreach (var id in flushed.Keys.ToList())
         {
             var item = Find(id);
@@ -1309,6 +1378,32 @@ public sealed class DownloadStore
             if (!resumable || (!unflushed.Contains(id) && SegmentedDownloader.TryFlushToDisk(item!.PartPath))) flushed.Remove(id);
         }
         Save();
+    }
+
+    /// Paused for Windows ending the session, and started again if it does not end after all.
+    private readonly List<Guid> suspended = [];
+
+    /// Windows asks whether the session may end: the list is saved with the downloads paused, as when the app closes,
+    /// but the app goes on. Another app may still stop the shutdown (ResumeAfterSessionEnd).
+    public void SuspendForSessionEnd()
+    {
+        foreach (var item in Items.Where(i => i.State.IsActive() || i.State == DownloadState.queued).ToList())
+        {
+            if (!suspended.Contains(item.Id)) suspended.Add(item.Id);
+            Pause(item.Id);
+        }
+        FlushStoppedAndSave();
+    }
+
+    /// The session did not end: what was paused for it goes on (what was removed or started again meanwhile is left be).
+    public void ResumeAfterSessionEnd()
+    {
+        var ids = suspended.ToList();
+        suspended.Clear();
+        foreach (var id in ids)
+            if (Find(id) is { State: DownloadState.paused }) Resume(id);
+        PumpQueue();
+        RaiseChanged();
     }
 
     // ---- Speed measurement ----
@@ -1406,7 +1501,9 @@ public sealed class DownloadStore
         // a backup's list, a row that could not be read, a list set aside not long ago) such a part file may well
         // belong to a download that is merely missing from the list, and deleting it is what cannot be undone.
         if (asItStood && !SetAsideLately()) CleanupOrphanParts();
-        if (scrubBackup) ScheduleSave();
+        // Brought back from the backup: written out at once, not at the first change. Until then the backup would be
+        // the only copy, and the next save would make the list it replaces (none) the backup (Victus, round 9).
+        if (scrubBackup || (!asItStood && Items.Count > 0)) ScheduleSave();
         return true;
     }
 

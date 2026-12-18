@@ -150,6 +150,10 @@ public sealed class TestServer : IDisposable
             case "/forbidden":
                 await Head(s, "403 Forbidden", "Content-Length: 0");
                 return true;
+            case "/not-a-browser":
+                // Like w3.org (Victus, round 9): a browser's User-Agent without the rest of what a browser sends is a bot.
+                if (headers.GetValueOrDefault("User-Agent", "").StartsWith("Mozilla/")) { await Head(s, "403 Forbidden", "Content-Length: 0"); return true; }
+                break;
             case "/busy":
                 if (range is not null and not (0, 0) && Interlocked.Decrement(ref BusyFirst) >= 0)
                 {

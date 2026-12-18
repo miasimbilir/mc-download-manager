@@ -55,6 +55,7 @@ public class UnfinishedTests
         File.WriteAllBytes(first.PartPath, new byte[10]);
         File.WriteAllBytes(second.PartPath, new byte[10]);
         rig.Dispose();
+        await Task.Delay(1200);                             // the save closing asks for has run (see the test below)
         // What a power failure can leave of a file that was being written: its length, and zeros.
         File.WriteAllBytes(rig.StoreFile, new byte[300]);
 
@@ -64,7 +65,8 @@ public class UnfinishedTests
         Assert.True(File.Exists(second.PartPath));
         var aside = Assert.Single(SetAside(rig));
         Assert.Equal(new byte[300], File.ReadAllBytes(aside));                  // the damaged file itself is kept
-        rig.On(s => s.Save());
+        // Written again by itself, without waiting for a change: until then the backup was the only copy.
+        await Setup.Until(() => File.Exists(rig.StoreFile), 5, "the list written back");
         Assert.Equal(2, JsonDocument.Parse(File.ReadAllText(rig.StoreFile)).RootElement.GetArrayLength());
 
         // A part file with no row is left alone as long as that set-aside list is recent: it may belong to a
@@ -472,5 +474,30 @@ public class UnfinishedTests
             await MainThread.Run(store.Shutdown);
             File.Delete(ofUnfinished);
         }
+    }
+
+    // ---- Windows ending the session ----
+
+    [Fact]
+    public async Task When_Windows_asks_to_end_the_session_the_list_is_saved_paused_and_a_cancelled_shutdown_resumes_it()
+    {
+        using var server = new TestServer(3 * 1024 * 1024) { ChunkDelayMs = 30 };
+        using var rig = new StoreTests.Rig(s => s.SegmentCount = 1);
+        var mine = rig.Add(server.Url("/slow?mine"));
+        await Setup.Until(() => mine.ReceivedBytes > 0, what: "progress");
+        rig.On(s => s.Pause(mine.Id));                      // paused by the user before: stays paused
+        var running = rig.Add(server.Url("/slow?running"));
+        await Setup.Until(() => running.ReceivedBytes > 0, what: "progress");
+
+        rig.On(s => s.SuspendForSessionEnd());
+        Assert.Equal(DownloadState.paused, running.State);
+        await Settled(rig, running);                        // what the list says is on the disk
+        Assert.Equal("paused", Saved(rig, running.Id).GetProperty("State").GetString());
+
+        server.ChunkDelayMs = 0;
+        rig.On(s => s.ResumeAfterSessionEnd());             // another app stopped the shutdown
+        await rig.Wait(running, DownloadState.completed);
+        Assert.Equal(server.Data, File.ReadAllBytes(running.FinalPath!));
+        Assert.Equal(DownloadState.paused, mine.State);
     }
 }

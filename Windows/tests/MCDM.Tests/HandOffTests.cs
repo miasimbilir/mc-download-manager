@@ -154,6 +154,29 @@ public class HandOffTests
     }
 
     [Fact]
+    public async Task A_site_that_refuses_a_browser_name_is_asked_once_more_under_the_apps_own()
+    {
+        using var server = new TestServer(200_000);
+        using var rig = new StoreTests.Rig();
+        var item = rig.Add(server.Url("/not-a-browser"));
+        await rig.Wait(item, DownloadState.completed);
+        Assert.Equal(server.Data, File.ReadAllBytes(item.FinalPath!));
+        Assert.Equal(DownloadStore.OwnUserAgent, item.Headers["User-Agent"]);
+    }
+
+    [Fact]
+    public async Task When_that_does_not_help_the_download_keeps_the_name_it_came_with()
+    {
+        using var server = new TestServer(1000);
+        var ui = new HandOffUi(HandOffAnswer.Close);
+        using var rig = new StoreTests.Rig(ui: ui);
+        var item = rig.Add(server.Url("/forbidden"));
+        await rig.Wait(item, DownloadState.failed);
+        await Setup.Until(() => { lock (ui.Asked) return ui.Asked.Count == 1; });     // asked once, after both tries
+        Assert.Equal(DownloadStore.DefaultUserAgent, item.Headers["User-Agent"]);
+    }
+
+    [Fact]
     public void The_bridge_keeps_the_site_list_and_reports_the_extension_version()
     {
         var bundled = Path.Combine(Setup.TempDir(), "ChromeExtension");

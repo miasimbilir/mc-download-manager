@@ -1,4 +1,6 @@
 {
+ "A download could not be completed, so the computer was not put to sleep.": "Bir indirme tamamlanamadığı için bilgisayar uyutulmadı.",
+ "A download could not be completed, so the computer was not shut down.": "Bir indirme tamamlanamadığı için bilgisayar kapatılmadı.",
  "A file with this name is already there. This one will be saved as “{0}”.": "Bu adda bir dosya zaten var. Yenisi “{0}” adıyla kaydedilecek.",
  "Accent colour": "Vurgu rengi",
  "Add a download by URL (Ctrl+N)": "URL ile indirme ekle (Ctrl+N)",

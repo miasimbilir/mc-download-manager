@@ -42,6 +42,7 @@ public sealed class AppSettings : INotifyPropertyChanged
     private bool autoUpdateYtDlp = true;
     private string skippedVersion = "";
     private DateTime lastUpdateCheck;
+    private DateTime lastYtDlpCheck;
     private bool? startWithWindows;
     private string theme = "system";
     private string accentColor = "";
@@ -195,6 +196,9 @@ public sealed class AppSettings : INotifyPropertyChanged
     /// "Skip This Version": this release is not offered again (a later one is).
     public string SkippedVersion { get => skippedVersion; set => Set(ref skippedVersion, value ?? ""); }
     public DateTime LastUpdateCheck { get => lastUpdateCheck; set => Set(ref lastUpdateCheck, value); }
+    /// When yt-dlp was last checked for a newer release (UTC). Kept here, so that starting the app does not mean one more
+    /// check before the first video (Victus, round 9).
+    public DateTime LastYtDlpCheck { get => lastYtDlpCheck; set => Set(ref lastYtDlpCheck, value); }
 
     /// "system" (follow Windows), "light" or "dark".
     public string Theme { get => theme; set => Set(ref theme, value is "light" or "dark" ? value : "system"); }

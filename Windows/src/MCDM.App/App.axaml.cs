@@ -76,7 +76,12 @@ public partial class App : Application, IStoreUi
 
         if (!Headless && ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
         {
-            desktop.ShutdownRequested += (_, _) => Shutdown();
+            // Set up once the app runs (the lifetime has subscribed to Windows' question by then); the old way where
+            // that cannot be done.
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (!SessionEnd.Watch(desktop, MainWindow, SessionEndAsked, SessionEnded)) desktop.ShutdownRequested += (_, _) => Shutdown();
+            });
             SetupTray();
             Store.Changed += UpdateTray;
             Server.PropertyChanged += (_, _) => UpdateTray();
@@ -334,6 +339,14 @@ public partial class App : Application, IStoreUi
             if (Server.IsExtensionOutdated(next)) { _ = TellOutdatedExtension(next); return; }
     }
 
+    public void QueueEndSkipped(QueueEndAction action)
+    {
+        if (Headless || action == QueueEndAction.None) return;
+        ToastWindow.Show(this, AppInfo.Name, action == QueueEndAction.Shutdown
+            ? Loc.T("A download could not be completed, so the computer was not shut down.")
+            : Loc.T("A download could not be completed, so the computer was not put to sleep."));
+    }
+
     public async void QueueFinished(QueueEndAction action)
     {
         if (Headless || action == QueueEndAction.None) return;
@@ -442,6 +455,35 @@ public partial class App : Application, IStoreUi
     }
 
     // ---- Exit ----
+
+    // ---- Windows signing out or shutting down ----
+
+    private DispatcherTimer? sessionTimer;
+
+    /// Windows asks whether the session may end: everything is saved and the downloads pause, in case it does.
+    private void SessionEndAsked()
+    {
+        if (Quitting) return;
+        try { Store.SuspendForSessionEnd(); } catch (Exception e) { CrashLog.Write(e); }
+        // Should no answer come (WM_ENDSESSION), the downloads go on after a while all the same.
+        sessionTimer?.Stop();
+        sessionTimer = new DispatcherTimer { Interval = TimeSpan.FromMinutes(3) };
+        sessionTimer.Tick += (_, _) => SessionEnded(false);
+        sessionTimer.Start();
+    }
+
+    /// `ending`: the session ends now and the app with it. Otherwise another app stopped it and the downloads go on.
+    private void SessionEnded(bool ending)
+    {
+        sessionTimer?.Stop();
+        sessionTimer = null;
+        if (Quitting) return;
+        if (ending) Quit();
+        else
+        {
+            try { Store.ResumeAfterSessionEnd(); } catch (Exception e) { CrashLog.Write(e); }
+        }
+    }
 
     public void Quit()
     {

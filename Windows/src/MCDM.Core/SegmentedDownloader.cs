@@ -57,6 +57,7 @@ public sealed class SegmentedDownloader
     public static TimeSpan IdleTimeout { get; set; } = TimeSpan.FromSeconds(30);
     internal static double BackoffScale { get; set; } = 1;      // tests shorten the waits
     private const int MaxAttempts = 12;
+    private const int ProbeRetries = 2;
     private const int MaxRedirects = 10;
 
     private readonly Configuration config;
@@ -80,7 +81,7 @@ public sealed class SegmentedDownloader
     private long expectedTotal = -1;
     private bool resuming;              // the parts on disk come from an earlier run
     private int? acceptedConnections;
-    private bool limited;               // a 429/503 came while other connections were receiving data
+    private bool limited;               // a 423/429/503 came while other connections were receiving data
     private int transferring, peakTransferring;     // connections receiving data now / at most at once
     private int restarts;
     private const int MaxRestarts = 2;
@@ -201,10 +202,22 @@ public sealed class SegmentedDownloader
             resolvedFrom = null;
         }
         ProbeResult? probe = null;
-        try { probe = await ProbeAsync(ct).ConfigureAwait(false); }
+        try
+        {
+            // "Too many connections" for the first request: those of a download that has just ended may still count.
+            for (int attempt = 1; probe == null; attempt++)
+            {
+                try { probe = await ProbeAsync(ct).ConfigureAwait(false); }
+                catch (HttpStatusError e) when (IsTooMany(e.Status) && attempt <= ProbeRetries)
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(1.5 * attempt * BackoffScale), ct).ConfigureAwait(false);
+                }
+            }
+        }
         // Some servers (signed / one-shot links, anti download-manager checks) refuse a Range request
         // but serve the plain GET a browser would send: try that once before giving up.
-        catch (HttpStatusError e) when (!IsThrottle(e.Status)) { }
+        // 423 as well: elsewhere it may mean something other than a limit.
+        catch (HttpStatusError e) when (!IsThrottle(e.Status) || e.Status == 423) { }
         if (probe == null)
         {
             await RunSingleAsync(ct, reportProbe: true).ConfigureAwait(false);
@@ -689,11 +702,11 @@ public sealed class SegmentedDownloader
 
         void Fatal(Exception e) { fatal ??= e; multi.Cancel(); }
 
-        // Server-side limiting (429/503): lower the connection count and put the segment back in front.
+        // Server-side limiting (423/429/503): lower the connection count and put the segment back in front.
         void Throttle(int i, int status)
         {
-            // 429 and 503 are how file servers say "too many connections": the others that are open are what it accepts.
-            if (status is 429 or 503 && transferring > 0) limited = true;
+            // "Too many connections": the others that are open are what the server accepts.
+            if (IsTooMany(status) && transferring > 0) limited = true;
             activeLimit = Math.Max(1, Math.Min(activeLimit, active - 1) - 1);
             var attempt = ++retries[i];
             if (attempt > MaxAttempts) { Fatal(new HttpStatusError(status)); return; }
@@ -1042,7 +1055,11 @@ public sealed class SegmentedDownloader
         : new HttpStatusError(status);
 
     /// Statuses that mean "slow down / try again later" rather than "no".
-    internal static bool IsThrottle(int status) => status is 408 or 425 or 429 or 500 or 502 or 503 or 504;
+    internal static bool IsThrottle(int status) => IsTooMany(status) || status is 408 or 425 or 500 or 502 or 504;
+
+    /// How file servers say "too many connections". 423 (Locked): myabandonware.com serves 5 connections per visitor
+    /// and redirects every further one to a page that answers with it (Victus, 30 Dec 2026).
+    internal static bool IsTooMany(int status) => status is 423 or 429 or 503;
 
     // ---- Single stream (no Range support) ----
 

@@ -131,6 +131,40 @@ public class StoreTests
         rig.Dispose();
     }
 
+    /// myabandonware.com: 5 connections per visitor, every further one is redirected to a page that answers 423.
+    [Fact]
+    public async Task A_423_page_for_extra_connections_is_a_limit_and_not_a_refusal()
+    {
+        using var server = new TestServer(3 * 1024 * 1024) { MaxConcurrent = 5, LimitPage = true, ChunkDelayMs = 4 };
+        using var rig = new Rig(s => s.SegmentCount = 8);
+        var item = rig.Add(server.Url("/throttle"));
+        await rig.Wait(item, DownloadState.completed, 60);
+        Assert.Equal(server.Data, File.ReadAllBytes(item.FinalPath!));
+        Assert.True(server.Throttled > 0);
+        await Setup.Until(() => rig.On(s => rig.Settings.ConnectionLimit(server.Url("/throttle"), DateTime.UtcNow)) != null, what: "the limit to be remembered");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_second_file_waits_while_the_first_one_has_all_the_connections_the_site_gives(bool pauseFirst)
+    {
+        using var server = new TestServer(3 * 1024 * 1024) { MaxConcurrent = 2, LimitPage = true, ChunkDelayMs = 120 };
+        using var rig = new Rig(s => { s.SegmentCount = 2; s.MaxConcurrent = 3; });
+        var first = rig.Add(server.Url("/throttle"));
+        await Setup.Until(() => server.PeakConcurrent == 2 && first.ReceivedBytes > 0, what: "the first file to take both connections");
+        var second = rig.Add(server.Url("/throttle"));
+        await rig.Wait(second, DownloadState.probing);
+        await rig.Wait(second, DownloadState.queued);
+        Assert.Equal(DownloadState.downloading, first.State);
+        Assert.Null(second.ErrorMessage);
+        server.ChunkDelayMs = 0;
+        if (pauseFirst) rig.On(s => s.Pause(first.Id));
+        await rig.Wait(second, DownloadState.completed, 60);
+        Assert.Equal(server.Data, File.ReadAllBytes(second.FinalPath!));
+        Assert.Equal(pauseFirst ? DownloadState.paused : DownloadState.completed, first.State);
+    }
+
     [Fact]
     public async Task A_server_that_took_fewer_connections_gets_that_many_next_time()
     {

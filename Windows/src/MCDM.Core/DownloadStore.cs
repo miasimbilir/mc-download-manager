@@ -167,6 +167,9 @@ public sealed class DownloadStore
         set
         {
             if (whenDone == value) return;
+            // Chosen anew: nothing has ended since. Switched from one action to the other (sleep, shut down) while
+            // the first still waits for a question to be answered: what has ended still counts.
+            if (whenDone == QueueEndAction.None) endedSince = false;
             whenDone = value;
             // What had failed before the choice was made (and was seen then) does not count against it.
             failedBefore = [.. Items.Where(i => i.State == DownloadState.failed).Select(i => i.Id)];
@@ -423,6 +426,7 @@ public sealed class DownloadStore
         {
             if (slots <= 0) break;
             if (item.State != DownloadState.queued || item.AwaitingConfirmation) continue;
+            if (waitingForSite.Contains(item.Id) && SiteBusy(item)) continue;
             StartItem(item);
             slots--;
         }
@@ -445,9 +449,17 @@ public sealed class DownloadStore
         RaiseChanged();
     }
 
+    /// Downloads the server turned away with "too many connections" while another one from the same site was running:
+    /// they stay in the queue until none is (PumpQueue).
+    private readonly HashSet<Guid> waitingForSite = [];
+
+    private bool SiteBusy(DownloadItem item) =>
+        Sites.Key(item.Url) is { } site && Items.Any(i => i.Id != item.Id && i.Kind == DownloadKind.file && i.State.IsActive() && Sites.Key(i.Url) == site);
+
     private void StartItem(DownloadItem item)
     {
         failedBefore.Remove(item.Id);
+        waitingForSite.Remove(item.Id);
         if (item.Kind == DownloadKind.video) StartVideo(item); else StartFile(item);
     }
 
@@ -473,7 +485,7 @@ public sealed class DownloadStore
                 i.Speed = 0;
             });
             ScheduleSave();
-            MainThread.Post(() => { PumpQueue(); QueueMayHaveEnded(); });
+            MainThread.Post(() => { PumpQueue(); DownloadEnded(); });
             return;
         }
         // A part file of another length than the file is not the one the parts describe (see PartFileMatches).
@@ -606,6 +618,14 @@ public sealed class DownloadStore
                 item.Touch();
             }
         }
+        else if (item.State.IsActive() && error is HttpStatusError e && SegmentedDownloader.IsTooMany(e.Status) && SiteBusy(item))
+        {
+            // The site's connections are taken by our own other download from it: not a failure, a matter of waiting.
+            waitingForSite.Add(id);
+            item.State = DownloadState.queued;
+            item.Speed = 0;
+            item.Touch();
+        }
         else if (item.State is not (DownloadState.paused or DownloadState.cancelled) && TryAsItself(item, error))
         {
             StartFile(item);
@@ -623,7 +643,7 @@ public sealed class DownloadStore
         }
         ScheduleSave();
         PumpQueue();
-        if (item.State is DownloadState.completed or DownloadState.failed) QueueMayHaveEnded();
+        if (item.State is DownloadState.completed or DownloadState.failed) DownloadEnded();
         RaiseChanged();
     }
 
@@ -659,7 +679,18 @@ public sealed class DownloadStore
     private void QueueMayHaveEnded()
     {
         if (whenDone == QueueEndAction.None) return;
-        if (Items.Any(i => i.State.IsActive() || i.State == DownloadState.queued)) return;
+        // A question that was answered, put off or closed is looked at again here, but is no end of the queue by
+        // itself: with nothing downloaded since the choice, "Download Later" or "Cancel" on a file from the browser
+        // (or pausing it, or closing "downloaded before") would otherwise start the countdown to shut down.
+        if (!endedSince) return;
+        if (Items.Any(i => i.State.IsActive() || i.State == DownloadState.queued))
+        {
+            // Something still runs: what has ended was not the last one, and the end of the queue is the one that is
+            // still to come (DownloadEnded says so again). Kept, it would turn a question closed after the user paused
+            // the rest into the end of the queue. A file behind its own question does not run: the end waits for it.
+            if (Items.Any(i => (i.State.IsActive() || i.State == DownloadState.queued) && !i.AwaitingConfirmation)) endedSince = false;
+            return;
+        }
         if (QuestionOpen) return;
         var action = whenDone;
         whenDone = QueueEndAction.None;
@@ -670,6 +701,16 @@ public sealed class DownloadStore
         else Ui.QueueFinished(action);
     }
 
+    /// A download ended by itself (finished or failed): from now on the queue can have ended.
+    private void DownloadEnded()
+    {
+        if (whenDone != QueueEndAction.None) endedSince = true;
+        QueueMayHaveEnded();
+    }
+
+    /// A download has ended by itself since "When done" was chosen, and nothing was running then (or has been seen
+    /// running since): the end of the queue, unless a question is still open.
+    private bool endedSince;
     /// Downloads that had already failed when "When done" was chosen.
     private HashSet<Guid> failedBefore = [];
     /// A download was handed to the browser since: it is still coming down there.
@@ -763,36 +804,45 @@ public sealed class DownloadStore
     // ---- Video (yt-dlp) ----
 
     private static readonly TimeSpan YtDlpCheckInterval = TimeSpan.FromHours(12);
+    internal static TimeSpan YtDlpCheckRetry { get; set; } = TimeSpan.FromMinutes(15);      // tests shorten it
 
     /// No check for 12 hours after the last one (Settings.LastYtDlpCheck); a time ahead of the clock (it was put back)
     /// counts as due.
+    /// After one that failed (no network) the next is due sooner, though not for every video: each may wait for GitHub.
     private bool YtDlpCheckDue()
     {
+        if (ytDlpCheckFailed is { } at && at.Elapsed < YtDlpCheckRetry) return false;
         var since = DateTime.UtcNow - Settings.LastYtDlpCheck;
         return since < TimeSpan.Zero || since >= YtDlpCheckInterval;
     }
     private bool ytDlpChecking;
+    private System.Diagnostics.Stopwatch? ytDlpCheckFailed;
     /// Videos waiting for that check (and the install it may lead to).
     private readonly HashSet<Guid> updateWaiters = [];
 
     private async void UpdateYtDlpIfNewer()
     {
+        var done = false;
         try
         {
-            if (await ToolInstaller.LatestYtDlpLookup().ConfigureAwait(true) is { } latest
+            var latest = await ToolInstaller.LatestYtDlpLookup().ConfigureAwait(true);
+            done = latest != null;
+            if (latest != null
                 && VideoDownloader.LocateYtDlp(Settings.YtdlpPath) is { } exe
                 && await Task.Run(() => VideoDownloader.Version(exe)).ConfigureAwait(true) is { Length: > 0 } current
                 && ToolInstaller.IsNewer(latest, current))
             {
                 foreach (var id in updateWaiters) Update(id, i => i.Stage = Loc.T("Updating yt-dlp…"));
                 while (ToolInstaller.Shared.Busy) await Task.Delay(500).ConfigureAwait(true);
-                await ToolInstaller.YtDlpUpdate().ConfigureAwait(true);      // a failure leaves the copy there was
+                done = false;
+                done = (await ToolInstaller.YtDlpUpdate().ConfigureAwait(true)).Error == null;      // a failure leaves the copy there was
             }
         }
         catch { }
         finally
         {
-            Settings.LastYtDlpCheck = DateTime.UtcNow;
+            if (done) Settings.LastYtDlpCheck = DateTime.UtcNow;
+            ytDlpCheckFailed = done ? null : System.Diagnostics.Stopwatch.StartNew();
             ytDlpChecking = false;
             var waiting = updateWaiters.ToList();
             updateWaiters.Clear();
@@ -829,7 +879,7 @@ public sealed class DownloadStore
                 i.State = DownloadState.failed;
                 i.ErrorMessage = Loc.T("yt-dlp not found. Use “Install yt-dlp” in Settings ▸ Video.");
             });
-            MainThread.Post(() => { PumpQueue(); QueueMayHaveEnded(); });
+            MainThread.Post(() => { PumpQueue(); DownloadEnded(); });
             return;
         }
         // A newer yt-dlp release is installed before the video starts: an outdated one is the most common reason a
@@ -1138,7 +1188,7 @@ public sealed class DownloadStore
         }
         ScheduleSave();
         PumpQueue();
-        QueueMayHaveEnded();
+        DownloadEnded();
         RaiseChanged();
     }
 
@@ -1387,7 +1437,9 @@ public sealed class DownloadStore
     /// but the app goes on. Another app may still stop the shutdown (ResumeAfterSessionEnd).
     public void SuspendForSessionEnd()
     {
-        foreach (var item in Items.Where(i => i.State.IsActive() || i.State == DownloadState.queued).ToList())
+        // A file still waiting for "download this?" is not running, and is left with its question: paused here and
+        // resumed after a shutdown that was called off, it would start without ever having been answered.
+        foreach (var item in Items.Where(i => (i.State.IsActive() || i.State == DownloadState.queued) && !i.AwaitingConfirmation).ToList())
         {
             if (!suspended.Contains(item.Id)) suspended.Add(item.Id);
             Pause(item.Id);

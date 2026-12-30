@@ -1,6 +1,6 @@
 # MC Download Manager for Windows — Privacy Policy
 
-Last updated: 18 December 2026. Applies to MC Download Manager for Windows (the Windows port published at https://github.com/miasimbilir/mc-download-manager), version 2.2.1 and later. Where versions differ, this is said below.
+Last updated: 30 December 2026. Applies to MC Download Manager for Windows (the Windows port published at https://github.com/miasimbilir/mc-download-manager), version 2.2.1 and later. Where versions differ, this is said below.
 
 **In short:** the app has no account, no analytics, no telemetry and no advertising. Everything it stores stays on your computer. It connects only to the addresses you download from, to GitHub (for its own updates and for the video tools), and to the browser extension on your own computer.
 
@@ -32,7 +32,7 @@ If clipboard watching is on (Settings ▸ General), the app looks at text you co
 - **The addresses you download from**, including the redirects they lead to. Cookies and sign-in headers are sent only to the site they came from, never to another site a redirect leads to. Google Drive share links are fetched from Google's download server.
 - **Video downloads** run yt-dlp, which connects to the video site (for example YouTube) and to the addresses that site gives it.
 - **Update check:** at start and from time to time the app asks the GitHub API (`api.github.com`) for the list of this project's releases. The request contains only the app name and version (in the `User-Agent`). If you choose to install an update, the installer is downloaded from GitHub and its checksum is verified. Update checks can be turned off in Settings.
-- **Video tools:** when you allow it, yt-dlp, FFmpeg and deno are downloaded from their official GitHub release pages and verified with their published checksums. From 2.2.3, before a video download the app asks GitHub (`github.com/yt-dlp/yt-dlp/releases/latest`) at most every 12 hours whether a newer yt-dlp exists, and installs it the same way; this can be turned off in Settings ▸ Video.
+- **Video tools:** when you allow it, yt-dlp, FFmpeg and deno are downloaded from their official GitHub release pages and verified with their published checksums. From 2.2.3, before a video download the app asks GitHub (`github.com/yt-dlp/yt-dlp/releases/latest`) at most every 12 hours (from 2.2.5, after a check that failed, again after 15 minutes at the earliest) whether a newer yt-dlp exists, and installs it the same way; this can be turned off in Settings ▸ Video.
 
 GitHub, Google and the sites you download from receive your IP address and the ordinary request information any download sends; their own privacy policies apply to that. The app sends no data about you or your use of it to the authors.
 
@@ -48,7 +48,7 @@ Changes to this policy are made in this file; its history is public on GitHub. Q
 
 # MC Download Manager (Windows) — Gizlilik Politikası
 
-Son güncelleme: 18 Aralık 2026. MC Download Manager'ın Windows sürümü (https://github.com/miasimbilir/mc-download-manager) için geçerlidir, 2.2.1 ve sonrası. Sürümler arasındaki farklar aşağıda belirtilmiştir.
+Son güncelleme: 30 Aralık 2026. MC Download Manager'ın Windows sürümü (https://github.com/miasimbilir/mc-download-manager) için geçerlidir, 2.2.1 ve sonrası. Sürümler arasındaki farklar aşağıda belirtilmiştir.
 
 **Kısaca:** Programda hesap, kullanım istatistiği, telemetri ya da reklam yoktur. Sakladığı her şey bilgisayarınızda kalır. Yalnız indirdiğiniz adreslere, GitHub'a (kendi güncellemeleri ve video araçları için) ve kendi bilgisayarınızdaki tarayıcı eklentisine bağlanır.
 
@@ -76,7 +76,7 @@ Pano izleme açıksa (Ayarlar ▸ Genel), program kopyaladığınız metne yaln�
 - İndirdiğiniz adresler ve yönlendirdikleri adresler. Çerezler ve oturum bilgileri yalnız geldikleri siteye gönderilir, yönlendirilen başka bir siteye gönderilmez.
 - Video indirmelerinde yt-dlp video sitesine bağlanır.
 - Güncelleme denetimi: Program GitHub'dan (`api.github.com`) bu projenin sürüm listesini ister. İstekte yalnız program adı ve sürümü bulunur. Ayarlardan kapatılabilir.
-- İzin verdiğinizde video araçları resmî GitHub sayfalarından indirilir ve sağlama toplamıyla denetlenir. 2.2.3'ten itibaren program, video indirmeden önce en çok 12 saatte bir GitHub'a (`github.com/yt-dlp/yt-dlp/releases/latest`) yeni bir yt-dlp olup olmadığını sorar ve varsa aynı yolla kurar; Ayarlar ▸ Video'dan kapatılabilir.
+- İzin verdiğinizde video araçları resmî GitHub sayfalarından indirilir ve sağlama toplamıyla denetlenir. 2.2.3'ten itibaren program, video indirmeden önce en çok 12 saatte bir (2.2.5'ten itibaren, denetim başarısız olduysa en erken 15 dakika sonra yeniden) GitHub'a (`github.com/yt-dlp/yt-dlp/releases/latest`) yeni bir yt-dlp olup olmadığını sorar ve varsa aynı yolla kurar; Ayarlar ▸ Video'dan kapatılabilir.
 
 GitHub, Google ve indirdiğiniz siteler, her indirmede olduğu gibi IP adresinizi ve olağan istek bilgilerini görür; bunlar için o sitelerin kendi gizlilik politikaları geçerlidir. Program, sizinle ya da kullanımınızla ilgili hiçbir bilgiyi geliştiricilere göndermez.
 

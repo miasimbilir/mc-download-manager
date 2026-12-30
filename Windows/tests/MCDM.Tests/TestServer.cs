@@ -17,6 +17,7 @@ public sealed class TestServer : IDisposable
 
     public ConcurrentQueue<(string Path, Dictionary<string, string> Headers, string Method)> Requests { get; } = new();
     public int MaxConcurrent;           // /throttle: answer 429 above this many open transfers
+    public bool LimitPage;              // /throttle: … by a redirect to a page that says 423 (myabandonware.com), the probe included
     public int DropFirst;               // /flaky: cut this many range responses short
     public int WrongStartOnce = 1;
     public int Changes;
@@ -226,13 +227,24 @@ public sealed class TestServer : IDisposable
                 break;
         }
 
+        if (route == "/423")
+        {
+            await Head(s, "423 Locked", "Content-Type: text/html; charset=utf-8", "Content-Length: 0");
+            return true;
+        }
+        if (route == "/throttle" && LimitPage && range is (0, 0) && Volatile.Read(ref concurrent) >= MaxConcurrent)
+        {
+            await Head(s, "307 Temporary Redirect", "Location: /423", "Content-Type: text/html", "Content-Length: 0");
+            return true;
+        }
         if (route == "/throttle" && range is not (0, 0))
         {
             if (Interlocked.Increment(ref concurrent) > MaxConcurrent)
             {
                 Interlocked.Decrement(ref concurrent);
                 Interlocked.Increment(ref Throttled);
-                await Head(s, "429 Too Many Requests", "Content-Length: 0", "Connection: close");
+                if (LimitPage) await Head(s, "307 Temporary Redirect", "Location: /423", "Content-Type: text/html", "Content-Length: 0", "Connection: close");
+                else await Head(s, "429 Too Many Requests", "Content-Length: 0", "Connection: close");
                 return false;
             }
             InterlockedMax(ref PeakConcurrent, concurrent);

@@ -380,4 +380,89 @@ public class AskTests
         await Setup.Until(() => ui.Finished.Count > 0, what: "the queue-end action after the answer");
         Assert.Equal([QueueEndAction.Sleep], ui.Finished);
     }
+
+    [Fact]
+    public async Task A_question_put_off_or_closed_is_not_the_end_of_the_queue()
+    {
+        using var server = new TestServer(100_000);
+        var ui = new Asker();
+        using var rig = Rig(ui);
+        rig.On(s => s.WhenDone = QueueEndAction.Shutdown);
+
+        // Nothing has been downloaded since the choice: "Cancel" and "Download Later" on a file from the browser end
+        // no queue, and the computer stays on.
+        ui.Download = _ => Task.FromResult(new DownloadAnswer(DownloadDecision.Cancel));
+        FromBrowser(rig, server.Url("/file?dropped"));
+        await Setup.Until(() => rig.On(s => s.Items.Count) == 0, what: "the cancelled download to leave the list");
+        ui.Download = _ => Task.FromResult(new DownloadAnswer(DownloadDecision.Later));
+        var later = FromBrowser(rig, server.Url("/file?later"));
+        await rig.Wait(later, DownloadState.paused);
+        await Task.Delay(300);
+        Assert.Empty(ui.Finished);
+        Assert.Empty(ui.Skipped);
+        Assert.Equal(QueueEndAction.Shutdown, rig.On(s => s.WhenDone));
+
+        // The download itself ending is the end of the queue, as before.
+        rig.On(s => s.Resume(later.Id));
+        await rig.Wait(later, DownloadState.completed);
+        await Setup.Until(() => ui.Finished.Count > 0, what: "the queue-end action");
+        Assert.Equal([QueueEndAction.Shutdown], ui.Finished);
+        Assert.Empty(ui.Skipped);
+    }
+
+    [Fact]
+    public async Task A_question_closed_after_the_rest_was_paused_is_not_the_end_of_the_queue_either()
+    {
+        using var server = new TestServer(2 * 1024 * 1024) { ChunkDelayMs = 150 };
+        var ui = new Asker();
+        using var rig = Rig(ui, s => s.SegmentCount = 1);
+        rig.On(s => s.WhenDone = QueueEndAction.Shutdown);
+
+        // One download ends while another still runs (not the end of the queue), and the user pauses the other.
+        var slow = rig.Add(server.Url("/slow?1"));
+        await Setup.Until(() => slow.ReceivedBytes > 0, what: "progress");
+        var quick = rig.Add(server.Url("/file?quick"));
+        await rig.Wait(quick, DownloadState.completed);
+        Assert.Equal(DownloadState.downloading, slow.State);
+        rig.On(s => s.Pause(slow.Id));
+
+        // "Download Later" on a file from the browser now ends no queue either.
+        ui.Download = _ => Task.FromResult(new DownloadAnswer(DownloadDecision.Later));
+        var later = FromBrowser(rig, server.Url("/file?later"));
+        await rig.Wait(later, DownloadState.paused);
+        await Task.Delay(300);
+        Assert.Empty(ui.Finished);
+        Assert.Empty(ui.Skipped);
+        Assert.Equal(QueueEndAction.Shutdown, rig.On(s => s.WhenDone));
+
+        // A download that ends by itself with nothing else running does.
+        rig.On(s => s.Resume(later.Id));
+        await rig.Wait(later, DownloadState.completed);
+        await Setup.Until(() => ui.Finished.Count > 0, what: "the queue-end action");
+        Assert.Equal([QueueEndAction.Shutdown], ui.Finished);
+        Assert.Empty(ui.Skipped);
+    }
+
+    [Fact]
+    public async Task A_file_waiting_for_its_answer_does_not_start_by_itself_after_a_shutdown_that_was_called_off()
+    {
+        using var server = new TestServer(100_000);
+        var ui = new Asker();
+        var answer = new TaskCompletionSource<DownloadAnswer>();
+        ui.Download = _ => answer.Task;
+        using var rig = Rig(ui);
+        var item = FromBrowser(rig, server.Url("/file?asked"));
+        Assert.True(item.AwaitingConfirmation);
+
+        rig.On(s => s.SuspendForSessionEnd());              // Windows asks whether the session may end…
+        rig.On(s => s.ResumeAfterSessionEnd());             // …and another app stops it
+        await Task.Delay(300);
+        Assert.Equal(DownloadState.queued, item.State);     // still behind its question
+        Assert.True(item.AwaitingConfirmation);
+        Assert.DoesNotContain(server.Requests, q => q.Method == "GET");
+
+        answer.SetResult(DownloadAnswer.Start);
+        await rig.Wait(item, DownloadState.completed);
+        Assert.Equal(server.Data, File.ReadAllBytes(item.FinalPath!));
+    }
 }

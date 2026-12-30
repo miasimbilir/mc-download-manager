@@ -210,14 +210,14 @@ public class YtDlpUpdateTests
         File.SetUnixFileMode(ToolInstaller.UserYtDlpPath, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
     }
 
-    private static async Task<(int Lookups, int Installs)> Run(string latest, string current, Action<AppSettings>? configure = null, int videos = 2)
+    private static async Task<(int Lookups, int Installs)> Run(string? latest, string current, Action<AppSettings>? configure = null, int videos = 2, Exception? installError = null, int pauseMs = 0)
     {
         var lookups = 0;
         var installs = 0;
         var lookup = ToolInstaller.LatestYtDlpLookup;
         var update = ToolInstaller.YtDlpUpdate;
-        ToolInstaller.LatestYtDlpLookup = () => { Interlocked.Increment(ref lookups); return Task.FromResult<string?>(latest); };
-        ToolInstaller.YtDlpUpdate = () => { Interlocked.Increment(ref installs); return Task.FromResult<(string?, Exception?)>((latest, null)); };
+        ToolInstaller.LatestYtDlpLookup = () => { Interlocked.Increment(ref lookups); return Task.FromResult(latest); };
+        ToolInstaller.YtDlpUpdate = () => { Interlocked.Increment(ref installs); return Task.FromResult((installError == null ? latest : null, installError)); };
         try
         {
             var dir = Setup.TempDir();
@@ -231,6 +231,7 @@ public class YtDlpUpdateTests
             {
                 var item = rig.Add($"https://video.example/watch/{n}", DownloadKind.video);
                 await rig.Wait(item, DownloadState.completed);
+                await Task.Delay(pauseMs);
             }
             return (lookups, installs);
         }
@@ -267,10 +268,9 @@ public class YtDlpUpdateTests
     public async Task A_check_that_fails_does_not_hold_the_video_up()
     {
         if (OperatingSystem.IsWindows()) return;
-        var update = ToolInstaller.YtDlpUpdate;
-        ToolInstaller.YtDlpUpdate = () => Task.FromResult<(string?, Exception?)>((null, new IOException("offline")));
-        try { Assert.Equal(1, (await Run("2026.12.10", "2026.11.23", videos: 1)).Lookups); }
-        finally { ToolInstaller.YtDlpUpdate = update; }
+        // The videos complete (Run waits for that); the second one is not made to wait for GitHub again.
+        Assert.Equal((1, 0), await Run(null, "2026.11.23"));
+        Assert.Equal((1, 1), await Run("2026.12.10", "2026.11.23", installError: new IOException("offline")));
     }
 
     [Fact]
@@ -290,6 +290,22 @@ public class YtDlpUpdateTests
         AppSettings? settings = null;
         await Run("2026.11.23", "2026.11.23", s => settings = s, videos: 1);
         Assert.InRange(DateTime.UtcNow - settings!.LastYtDlpCheck, TimeSpan.Zero, TimeSpan.FromMinutes(1));
+    }
+
+    [Fact]
+    public async Task A_check_that_failed_is_not_written_down_and_is_made_again_after_a_while()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        AppSettings? settings = null;
+        await Run(null, "2026.11.23", s => settings = s, videos: 1);
+        Assert.Equal(default, settings!.LastYtDlpCheck);
+        await Run("2026.12.10", "2026.11.23", s => settings = s, videos: 1, installError: new IOException("offline"));
+        Assert.Equal(default, settings!.LastYtDlpCheck);
+
+        var retry = DownloadStore.YtDlpCheckRetry;
+        DownloadStore.YtDlpCheckRetry = TimeSpan.FromSeconds(1);
+        try { Assert.Equal((2, 0), await Run(null, "2026.11.23", pauseMs: 1200)); }
+        finally { DownloadStore.YtDlpCheckRetry = retry; }
     }
 
     [Fact]
